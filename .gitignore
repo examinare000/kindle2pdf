@@ -1,0 +1,13 @@
+# macOS
+.DS_Store
+
+# agentDevTemplate の指示書実体群（symlink 参照・正本はテンプレ側）は git 追跡しない。
+# clone 直後は scripts/setup-agent-rules.sh / create_new_project.sh で復元する。
+/agent-rules
+/CLAUDE.md
+/AGENT.md
+/GEMINI.md
+/.claude/agents
+/.claude/hooks
+/scripts/check-docs.sh
+/scripts/setup-agent-rules.sh
