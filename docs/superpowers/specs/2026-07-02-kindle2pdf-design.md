@@ -13,6 +13,13 @@
 私的アーカイブする自作アプリを開発する。
 
 私的複製・可読性向上・全文検索を目的とし、配布・共有は想定しない。
+生成した検索可能 PDF を AI サービス（NotebookLM 等）に読み込ませ、要約・
+壁打ちに活用する用途も想定する。
+
+機能面は市販の「0秒読書 for Mac」を参考にする（キャプチャ範囲選択・送り方向指定・
+上限ページ・透明テキスト付き検索可能 PDF・画像最適化・サブディスプレイ対応）。
+ただし QR コード埋め込み（ユーザー追跡）やパスワードロック等の商用保護機能は
+個人利用ツールの趣旨に合わないため採用しない。
 
 ## 2. スコープ
 
@@ -23,6 +30,9 @@
 - 検索可能 PDF の生成（キャプチャ画像 + 各語の bbox に重ねた不可視テキスト層）
 - CLI 操作（将来 GUI ラッパーを被せる拡張余地を残す）
 - 中断復帰のための軽量チェックポイント
+- 画像最適化オプション（解像度縮小 / モノクロ化 / JPEG 品質調整によるファイルサイズ削減）
+- サブディスプレイ表示の Kindle もキャプチャ対象にできる
+- ページ送りをキー送出 / 指定座標クリックの両方式に対応（送り方向を選択可能）
 
 ### スコープ外（YAGNI）
 - Windows / 物理 Kindle 端末 / ブラウザ版(Cloud Reader) / モバイルアプリ対応
@@ -53,9 +63,10 @@
 ```
 CLI (click)
   └─ Orchestrator（キャプチャ→OCR→PDF追記ループの制御・チェックポイント）
-       ├─ WindowController   … Kindleの前面化・フルスクリーン・ページ送りキー送出
-       ├─ ScreenCapturer     … キャリブレーション矩形で画面取り込み（Retina等倍）
+       ├─ WindowController   … Kindleの前面化・フルスクリーン・ページ送り（キー/クリック）
+       ├─ ScreenCapturer     … キャリブレーション矩形で画面取り込み（Retina等倍・複数ディスプレイ対応）
        ├─ PageDetector       … 安定待ち・重複破棄・終端判定（差分 + 上限安全弁）
+       ├─ ImageOptimizer     … 解像度縮小 / モノクロ化 / JPEG圧縮（任意・PDF追記前段）
        ├─ OcrEngine (interface) … 既定: AppleVisionEngine（ocrmac）/ 将来クラウド差替
        ├─ PdfWriter          … 画像 + 透明テキスト層をページ追記（PyMuPDF）
        └─ Calibrator         … 初回の取り込み矩形の対話取得・保存 / 再利用
@@ -65,9 +76,10 @@ CLI (click)
 | モジュール | 責務 | 主な依存 |
 |---|---|---|
 | Orchestrator | 全体ループ制御、チェックポイント、終了判定 | 全モジュール |
-| WindowController | Kindle 前面化・フルスクリーン化・ページ送りキー送出 | Accessibility API / cliclick / AppleScript |
-| ScreenCapturer | 指定矩形のキャプチャ（Retina 等倍・高精細） | ScreenCaptureKit/CoreGraphics(pyobjc) or `screencapture -R` |
+| WindowController | Kindle 前面化・フルスクリーン化・ページ送り（キー送出 / 指定座標クリック、方向選択） | Accessibility API / cliclick / AppleScript |
+| ScreenCapturer | 指定矩形のキャプチャ（Retina 等倍・高精細・サブディスプレイ対応） | ScreenCaptureKit/CoreGraphics(pyobjc) or `screencapture -R` |
 | PageDetector | フレーム安定待ち・重複破棄・差分による終端判定 | （純粋ロジック中心・画像差分） |
+| ImageOptimizer | 解像度縮小・モノクロ化・JPEG 品質調整（任意、PDF 追記前段でファイルサイズ削減） | Pillow |
 | OcrEngine | 画像 → テキスト + 各語 bbox + 信頼度。抽象インターフェース | ocrmac (Apple Vision) |
 | PdfWriter | 画像描画 + bbox 位置に不可視テキストを重ねてページ追記 | PyMuPDF |
 | Calibrator | 取り込み矩形の初回取得・保存・再利用 | 設定ファイル |
@@ -81,10 +93,11 @@ CLI (click)
 2. PageDetector: 直前ページとの差分を計算
      - 差分あり → 3へ
      - 差分なし →「安定」→ さらに送っても不変なら【終端】ループ終了
-3. OcrEngine: 画像 → (テキスト + 各語の bbox + 信頼度)
-4. PdfWriter: 画像を1ページ描画 + bbox に透明テキストを重ねて追記
-5. Checkpoint: 処理済みページ番号を記録（クラッシュ復帰用）
-6. WindowController: ページ送りキー送出 → 画面安定待ち → 1へ
+3. OcrEngine: 元画像 → (テキスト + 各語の bbox + 信頼度)  ※OCRは高精細な元画像に対して実行
+4. ImageOptimizer: （任意）解像度縮小 / モノクロ化 / JPEG 圧縮。縮小時は bbox を同比率で写像
+5. PdfWriter: 最適化後画像を1ページ描画 + bbox に透明テキストを重ねて追記
+6. Checkpoint: 処理済みページ番号を記録（クラッシュ復帰用）
+7. WindowController: ページ送り（キー送出 or 指定座標クリック）→ 画面安定待ち → 1へ
    ↑ 上限ページ（安全弁）到達でも終了
 [完了] PDF に メタデータ(Title/Author) を書き込み保存
 ```
@@ -114,6 +127,7 @@ CLI (click)
 
 - 言語: Python 3.12+
 - OCR: `ocrmac`（Apple Vision ラッパー、bbox 取得可）
+- 画像処理: `Pillow`（解像度縮小・モノクロ化・JPEG 圧縮）
 - PDF: `PyMuPDF (fitz)`（画像描画 + 透明テキスト層 `render_mode=3`）
 - 画面取込: `ScreenCaptureKit`/CoreGraphics (pyobjc) または `screencapture -R` 矩形指定
 - ウィンドウ制御 / キー送出: Accessibility API (pyobjc) / `cliclick` / AppleScript
@@ -129,13 +143,21 @@ kindle2pdf calibrate
 
 # キャプチャ + PDF 生成（ストリーミング）
 kindle2pdf run \
-  --mode vertical \            # vertical | horizontal
+  --mode vertical \            # vertical | horizontal（縦書き/横書き）
+  --turn key \                 # key | click（ページ送り手段）
+  --turn-direction next \      # next | prev（送り方向）
   --title "書籍名" \           # 省略時はウィンドウタイトルから自動取得→上書き可
   --author "著者" \
   --output-dir ./output \      # 既定 ./output/, ファイル名 {title}.pdf（衝突時に連番）
-  --max-pages 800 \            # 安全弁（任意）
-  --ocr apple                  # 既定 apple（将来: cloud）
+  --max-pages 800 \            # 安全弁（任意, 既定 999）
+  --ocr apple \                # 既定 apple（将来: cloud）
+  --optimize \                 # 画像最適化を有効化（任意）
+  --max-width 1920 \           # 解像度上限（縮小, 任意）
+  --grayscale \                # モノクロ化（任意）
+  --jpeg-quality 80            # JPEG 品質（任意）
 ```
+
+- サブディスプレイ表示時も `calibrate` で対象ディスプレイ上の矩形を指定すれば対応。
 
 ### メタデータ / 出力
 - メタデータ取得: ウィンドウタイトルから自動取得 → CLI 引数で手動上書き可。
@@ -147,6 +169,8 @@ kindle2pdf run \
 
 - **PageDetector**: 差分判定・終端判定・重複破棄を固定画像フィクスチャで
   ユニットテスト（純粋関数化しやすく最重要）。
+- **ImageOptimizer**: 縮小・モノクロ化・JPEG 品質で出力サイズ/寸法が期待通りに
+  変わること、縮小時の bbox 写像倍率が正しいことをユニットテスト。
 - **PdfWriter**: 既知の画像 + bbox から生成した PDF から、透明テキストが
   検索・抽出できることを検証。
 - **OcrEngine**: インターフェースをモック化してオーケストレーションをテスト。
