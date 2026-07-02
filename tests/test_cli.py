@@ -7,6 +7,7 @@ AppleVisionEngine, Orchestrator, ...) patched out so no real capture/OCR/PDF
 generation ever runs.
 """
 
+import subprocess
 from unittest.mock import patch
 
 import click
@@ -611,3 +612,91 @@ class TestRunCommandWiring:
 
         # Verify PageDetector was initialized with the custom threshold
         mocks["detector"].assert_called_once_with(threshold=0.1)
+
+
+class TestRunCommandCheckpointScope:
+    """The checkpoint file must be scoped by title so a second book in the
+    same --output-dir does not inherit the first book's resume state."""
+
+    def test_checkpoint_path_includes_title(self, tmp_path):
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        try:
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--title",
+                    "本A",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code == 0, result.output
+        checkpoint_path = str(mocks["checkpoint"].call_args[0][0])
+        assert "本A" in checkpoint_path
+        assert checkpoint_path.endswith(".checkpoint.json")
+
+
+class TestRunCommandErrorHandling:
+    """Pipeline failures during run must surface as clean CLI errors (no raw
+    traceback) and the PDF handle must be released."""
+
+    def _invoke_with_run_side_effect(self, tmp_path, side_effect):
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        mocks["orchestrator"].return_value.run.side_effect = side_effect
+        try:
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--title",
+                    "本",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+        return result, mocks
+
+    def test_zero_page_runtime_error_becomes_clean_click_error(self, tmp_path):
+        result, mocks = self._invoke_with_run_side_effect(
+            tmp_path, RuntimeError("No pages were captured; refusing to finalize.")
+        )
+        assert result.exit_code != 0
+        assert "Traceback" not in result.output
+        assert "RuntimeError" not in result.output
+        assert "No pages were captured" in result.output
+        # PDF handle released even though run() raised.
+        mocks["pdf"].return_value.close.assert_called_once()
+
+    def test_subprocess_error_becomes_clean_click_error(self, tmp_path):
+        result, mocks = self._invoke_with_run_side_effect(
+            tmp_path, subprocess.CalledProcessError(1, "screencapture")
+        )
+        assert result.exit_code != 0
+        assert "Traceback" not in result.output
+        mocks["pdf"].return_value.close.assert_called_once()

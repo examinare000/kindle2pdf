@@ -93,10 +93,19 @@ class StaticOptimizer:
 class SpyPdf:
     """Records add_page/finalize calls; page_count reflects the initial
     (resumed) count plus every add_page call so far, per the Fake contract
-    the orchestrator relies on for its resume-integrity check."""
+    the orchestrator relies on for its resume-integrity check.
 
-    def __init__(self, initial_page_count: int = 0) -> None:
+    `output_path` mirrors the real PdfWriter's public attribute, which the
+    orchestrator reads directly as the single source of truth for the
+    output PDF path (rather than recomputing it from RunConfig)."""
+
+    def __init__(
+        self, initial_page_count: int = 0, output_path: str | None = None
+    ) -> None:
         self._page_count = initial_page_count
+        self.output_path = (
+            output_path if output_path is not None else "/tmp/kindle2pdf_test_output/test.pdf"
+        )
         self.add_page_calls: list[tuple] = []
         self.finalize_calls: list[tuple] = []
 
@@ -126,8 +135,8 @@ class SpyWindow:
 
 
 class SpyCheckpoint:
-    """Records record() calls; pages_done()/last_page_sha() reflect the
-    initial (resumed) state until updated by record()."""
+    """Records record()/clear() calls; pages_done()/last_page_sha() reflect
+    the initial (resumed) state until updated by record()."""
 
     def __init__(
         self, initial_pages_done: int = 0, initial_sha: str | None = None
@@ -135,6 +144,7 @@ class SpyCheckpoint:
         self._pages_done = initial_pages_done
         self._last_sha = initial_sha
         self.record_calls: list[tuple] = []
+        self.clear_calls: int = 0
 
     def record(self, page_number, output_pdf, last_page_sha) -> None:
         self.record_calls.append((page_number, output_pdf, last_page_sha))
@@ -146,6 +156,11 @@ class SpyCheckpoint:
 
     def last_page_sha(self) -> str | None:
         return self._last_sha
+
+    def clear(self) -> None:
+        self.clear_calls += 1
+        self._pages_done = 0
+        self._last_sha = None
 
 
 # ---- Helpers ------------------------------------------------------------
@@ -288,6 +303,45 @@ class TestOrchestratorZeroPagesGuard:
         assert pdf.finalize_calls == []
 
 
+class TestOrchestratorCheckpointClearOnFinalize:
+    """The checkpoint must be cleared once finalize() succeeds, so that a
+    second run over the same --output-dir/title doesn't inherit stale
+    pages_done/last_page_sha from a completed book."""
+
+    def test_clear_called_once_after_successful_finalize(self) -> None:
+        frames = [
+            _solid((5, 5, 5)),
+            _solid((5, 5, 5)),
+            _solid((5, 5, 5)),
+        ]
+        capturer = SequenceCapturer(frames)
+        checkpoint = SpyCheckpoint()
+        pdf = SpyPdf()
+        orchestrator = _make_orchestrator(
+            capturer, pdf=pdf, checkpoint=checkpoint, max_stabilize_polls=1
+        )
+        config = _make_config(stop_after=2, max_pages=1)
+
+        orchestrator.run(config)
+
+        assert pdf.finalize_calls != []
+        assert checkpoint.clear_calls == 1
+
+    def test_clear_not_called_when_zero_pages_guard_raises(self) -> None:
+        capturer = SequenceCapturer([_solid((1, 1, 1))] * 4)
+        checkpoint = SpyCheckpoint()
+        pdf = SpyPdf()
+        orchestrator = _make_orchestrator(
+            capturer, pdf=pdf, checkpoint=checkpoint
+        )
+        config = _make_config(max_pages=0)
+
+        with pytest.raises(RuntimeError):
+            orchestrator.run(config)
+
+        assert checkpoint.clear_calls == 0
+
+
 class TestOrchestratorResumeIntegrityCheck:
     """Mismatched checkpoint/pdf state on resume must warn and use the
     smaller (safer) value as the starting point."""
@@ -334,8 +388,11 @@ class TestOrchestratorCheckpointRecording:
         ]
         capturer = SequenceCapturer(frames)
         checkpoint = SpyCheckpoint()
+        # output_pdf recorded to the checkpoint must come from pdf.output_path
+        # (the single source of truth), not be recomputed from RunConfig.
+        pdf = SpyPdf(output_path="/tmp/kindle2pdf_test_output/本.pdf")
         orchestrator = _make_orchestrator(
-            capturer, checkpoint=checkpoint, max_stabilize_polls=1
+            capturer, pdf=pdf, checkpoint=checkpoint, max_stabilize_polls=1
         )
         config = _make_config(
             title="本",
@@ -353,6 +410,27 @@ class TestOrchestratorCheckpointRecording:
         assert isinstance(page1[2], str) and len(page1[2]) == 64  # sha256 hex digest
         assert page2[0] == 2
         assert page2[1] == "/tmp/kindle2pdf_test_output/本.pdf"
+
+    def test_checkpoint_output_pdf_uses_pdf_output_path_not_recomputed(self) -> None:
+        """Even if config.title/output_dir differ from pdf.output_path, the
+        checkpoint must record pdf.output_path -- the single source of truth
+        shared with cli.py/PdfWriter -- avoiding triple computation drift."""
+        frames = [_solid((3, 3, 3))] * 3
+        capturer = SequenceCapturer(frames)
+        checkpoint = SpyCheckpoint()
+        pdf = SpyPdf(output_path="/elsewhere/actual-output.pdf")
+        orchestrator = _make_orchestrator(
+            capturer, pdf=pdf, checkpoint=checkpoint, max_stabilize_polls=1
+        )
+        # Deliberately mismatched title/output_dir vs pdf.output_path.
+        config = _make_config(
+            title="別の書名", output_dir="/not/used", stop_after=2, max_pages=1
+        )
+
+        orchestrator.run(config)
+
+        assert len(checkpoint.record_calls) == 1
+        assert checkpoint.record_calls[0][1] == "/elsewhere/actual-output.pdf"
 
 
 class TestOrchestratorCumulativeMaxPagesOnResume:
