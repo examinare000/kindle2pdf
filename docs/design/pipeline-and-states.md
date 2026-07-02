@@ -20,27 +20,32 @@ sequenceDiagram
 
     CLI->>W: activate()（Kindle 前面化）
     CLI->>O: run(config)
-    loop pages < max_pages
-        O->>C: capture(rect)
-        C-->>O: image
+    O->>P: page_count() / K.pages_done() を突合（再開時の整合性検証）
+    loop pages_done_at_start + local < max_pages
+        O->>C: capture(region)
+        C-->>O: image（px。Retina では pt×backing_scale）
         alt 直前と同一（変化なし）
             O->>O: 連続一致カウント++
             note over O: 連続 stop_after 回で終端 → break
             O->>W: turn_page(...)（送りのみ・追記しない）
         else 新規ページ
             O->>R: recognize(image, mode)
-            R-->>O: OcrResult（bbox は元画像基準）
-            O->>I: optimize(image, optimize)
-            I-->>O: (optimized, scale)
-            O->>O: bbox を scale で写像
-            O->>I: to_jpeg_bytes(optimized, quality)
-            O->>P: add_page(bytes, size, scaled_result)
-            O->>K: record(pages, output_pdf)
-            O->>W: turn_page(method, direction, point)
+            R-->>O: OcrResult（読み順ソート済み・bbox は px）
+            O->>I: to_bytes(image, optimize)
+            note over I: 無効=ロスレスPNG / 有効=縮小・モノクロ・JPEG
+            I-->>O: (bytes, format)
+            O->>P: add_page(bytes, page_pt=領域pt, result, ocr_px=image実寸)
+            note over P: px→pt 倍率でテキスト層配置・増分保存
+            O->>K: record(pages, output_pdf, last_page_sha)
+            O->>W: turn_page(method, direction, click_point)
         end
     end
-    O->>P: finalize(title, author)
-    P-->>CLI: 検索可能 PDF
+    alt 追記ページ数 == 0
+        O-->>CLI: エラー終了（空 PDF を生成しない）
+    else
+        O->>P: finalize(title, author)
+        P-->>CLI: 検索可能 PDF
+    end
 ```
 
 ## 2. ページ処理の状態遷移
@@ -62,22 +67,31 @@ stateDiagram-v2
 ## 3. 終端検出アルゴリズム
 
 - ページ送り後にキャプチャし、**直前ページと同一**なら「送っても変化なし」とみなす。
-- 同一が **連続 `stop_after` 回**続いたら巻末確定（既定は 1。見開き等での誤終端が起きる書籍では増やす）。
+- 同一が **連続 `stop_after` 回**続いたら巻末確定。**既定は 2**（誤終端＝本の途中打ち切りの
+  コストは高く、逆に数ページ余分に送るコストは低いため、非対称に fail-safe 側へ倒す）。
 - 併せて **`max_pages` 安全弁**：終端が検出されなくても上限で必ず停止（暴走・無限ループ防止）。
-- 「同一判定」は `PageDetector.is_same_page`（差分比率 < 閾値）を用いる。閾値・`stop_after` は
-  調整可能とし、既定で堅く（誤終端しにくく）する。
+  判定は累積ページ（`pages_done_at_start + local`）で行う。
+- 「同一判定」は `PageDetector.is_same_page`（差分比率 < `diff_threshold`）を用いる。
+  `stop_after`・`diff_threshold` は `RunConfig`/CLI（`--stop-after` / `--diff-threshold`）で調整可能。
+- 白紙・章扉・見開き演出など「連続してほぼ同一」になりうる箇所で誤終端しないよう、既定を堅くする。
 
 ## 4. 安定待ち（アニメーション完了検出）
 
-- 送り直後はページめくりアニメでフレームがブレる。連続フレームの差分が閾値以下に
-  収束するまで待ってからキャプチャ対象を確定する（`PageDetector.is_stable`）。
-- タイムアウトを設け、収束しない場合は最後のフレームを採用しつつ警告する。
+- 送り直後はページめくりアニメでフレームがブレる。一定間隔でポーリングし、連続フレームの
+  差分が `diff_threshold` 以下に収束するまで待ってからキャプチャ対象を確定する（`PageDetector.is_stable`）。
+- パラメータ（内部定数・調整可）: ポーリング間隔、最小サンプル数、収束に要する連続一致数（≥2）、タイムアウト。
+- **中間フレーム誤検出の対策**: 安定確定後にもう 1 回追加キャプチャして再検証する二段階チェックを行う
+  （ページめくり途中の混在描画を「安定」と誤認しないため）。
+- タイムアウト時は最後のフレームを採用しつつ警告する（ローディング未完了の可能性を運用で認識）。
 
 ## 5. 中断復帰
 
-- 各ページ追記後に `Checkpoint.record(pages, output_pdf)` を書く。
-- 再実行時は `pages_done()` を参照し、途中の PDF へ追記再開する
-  （ストリーミングのため既生成ページの再 OCR は行わない）。
+- 各ページ追記後に PDF を増分保存し、`Checkpoint.record(pages, output_pdf, last_page_sha)` を書く。
+- 再実行時は起動時に **`Checkpoint.pages_done()` と 既存 PDF の `PdfWriter.page_count()` を突合**し、
+  不一致なら警告して安全側に調停する（データロス・重複を検出できるようにする）。
+- `last_page_sha` と現在キャプチャを照合し、Kindle 側の表示位置ズレ（アプリ再起動で先頭に戻る等）を
+  検出したら警告・確認を求める（運用手順でも「再開前に手動でページを合わせ 1 ページ試し送りで確認」を案内）。
+- 追記再開ではストリーミングのため既生成ページの再 OCR は行わない。
 - 完了時（`finalize` 後）はチェックポイントを `clear()` してよい。
 
 ## 6. 異常系・堅牢性
@@ -100,5 +114,9 @@ flowchart TD
 | 想定外ダイアログ | 一時停止・警告 |
 | キャプチャ失敗（権限等） | 明示エラーで停止。運用手順で権限付与を案内 |
 | OCR 失敗語 | 当該語スキップ、ページ処理は継続（画像は残るため検索性のみ劣化） |
-| 途中クラッシュ | チェックポイントから再開 |
-| 終端誤検出 | `stop_after` を増やす／`max_pages` で保護 |
+| 途中クラッシュ | 増分保存 + チェックポイントから再開 |
+| 終端誤検出 | 既定 `stop_after=2`／必要なら増やす／`max_pages` で保護 |
+| 再開時の PDF とチェックポイント不一致 | 起動時に突合し警告・安全側調停（データロス/重複を防ぐ） |
+| 表示位置ズレ（アプリ再起動で先頭復帰等） | `last_page_sha` 照合で検出・警告。再開前に手動確認 |
+| 1 ページも取得できず終端 | 空 PDF を生成せずエラー終了 |
+| 縦書きで語順が乱れる | OCR 結果を読み順にソート（右列→左列・列内上→下） |
