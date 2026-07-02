@@ -26,3 +26,8 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+# PyMuPDF(fitz) の SWIG バインディング由来の DeprecationWarning はライブラリ内部の
+# ノイズであり本コードに起因しない。出力を清潔に保つため当該メッセージのみ抑制する。
+filterwarnings = [
+    "ignore:builtin type .* has no __module__ attribute:DeprecationWarning",
+]
