@@ -50,7 +50,10 @@
 - **契約**: コンストラクタで新規/再開モードを受け取る（新規=空ドキュメント、再開=既存 PDF を再オープン）。`add_page(image_bytes, page_size_pt: (w,h), ocr_result: OcrResult, ocr_image_px_size: (w,h))` / `page_count() -> int` / `finalize(title, author)`。
 - **設計**:
   - ページは `page_size_pt`（= キャリブレーション領域の pt）で作る。テキストは倍率 `s = page_pt/ocr_px` で配置し、フォント/幅/高さは最小 1pt にクランプ。
-  - **永続化タイミング**: `add_page` ごとに増分保存でディスクへ確実に反映（クラッシュ時の追記済みページ保全）。
+  - **永続化タイミング**: `add_page` ごとに **PyMuPDF の incremental save** でディスクへ反映し、
+    全体の再シリアライズ（O(n²) I/O）を避ける。新規文書は初回のみフル保存して file-backed 化し、
+    以降は incremental で差分のみ追記（`save(path, incremental=True, encryption=PDF_ENCRYPT_KEEP)`）。
+    incremental save は追記型のため、途中クラッシュ時も直前の有効な startxref までは読める。
   - 日本語は組込み CJK フォント。挿入語が抽出できない場合は TextWriter/Font 方式へ切替（抽出可能となる方式を採用）。実装着手前に「1 ページ・日本語 CJK・不可視」の最小 PoC で実 PDF ビューアでの検索可否を確認（ADR-003）。
 - **エラー処理**: 保存先ディレクトリを生成。書き込み失敗は上位へ伝播。再開モードで既存 PDF が壊れている/開けない場合は明示エラー。
 - **テスト観点**: 保存後に不可視テキストが `get_text` で抽出できる、メタ Title 設定、複数ページ追記、`page_count` が実ページ数を返す、極端な px→pt 縮小でフォント/bbox が 0 にならない。
