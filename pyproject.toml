@@ -1,6 +1,6 @@
 [project]
 name = "kindle2pdf"
-version = "0.1.0"
+version = "0.2.0"
 description = "Add your description here"
 readme = "README.md"
 authors = [
@@ -14,6 +14,9 @@ dependencies = [
     "pymupdf>=1.28.0",
 ]
 
+[project.scripts]
+kindle2pdf = "kindle2pdf.cli:cli"
+
 [build-system]
 requires = ["uv_build>=0.11.25,<0.12.0"]
 build-backend = "uv_build"
@@ -26,3 +29,8 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+# PyMuPDF(fitz) の SWIG バインディング由来の DeprecationWarning はライブラリ内部の
+# ノイズであり本コードに起因しない。出力を清潔に保つため当該メッセージのみ抑制する。
+filterwarnings = [
+    "ignore:builtin type .* has no __module__ attribute:DeprecationWarning",
+]

@@ -1,0 +1,346 @@
+"""CLI entry point for kindle2pdf.
+
+Wires the already-implemented building blocks (calibration, capture,
+detection, OCR, optimization, PDF writing, window control, checkpointing)
+into two user-facing commands: `calibrate` (record the Kindle window's
+capture region) and `run` (drive the capture -> OCR -> PDF pipeline).
+"""
+
+import re
+import subprocess
+from pathlib import Path
+
+import click
+
+from kindle2pdf.calibrator import Calibrator, InvalidRegionError
+from kindle2pdf.checkpoint import Checkpoint
+from kindle2pdf.config_store import ConfigStore
+from kindle2pdf.image_optimizer import ImageOptimizer
+from kindle2pdf.models import (
+    OptimizeConfig,
+    PageMode,
+    RunConfig,
+    ScreenRegion,
+    TurnDirection,
+    TurnMethod,
+)
+from kindle2pdf.ocr.apple_vision import AppleVisionEngine
+from kindle2pdf.orchestrator import Orchestrator
+from kindle2pdf.page_detector import PageDetector
+from kindle2pdf.pdf_writer import PdfWriter
+from kindle2pdf.screen_capturer import ScreenCapturer
+from kindle2pdf.window_controller import WindowController
+
+# Default calibration config location. A plain module-level Path
+# construction has no filesystem side effects, so this is safe at import
+# time; tests override it per-invocation via `--config`.
+_DEFAULT_CONFIG_PATH = Path.home() / ".config" / "kindle2pdf" / "calibration.json"
+
+# Filename safety limits for sanitize_filename().
+_MAX_FILENAME_LENGTH = 200
+_PATH_SEPARATOR_CHARS = re.compile(r"[/\\:]")
+
+
+def parse_region(value: str) -> ScreenRegion:
+    """Parse a "x,y,width,height" string into a ScreenRegion.
+
+    Args:
+        value: Comma-separated region string, e.g. "0,0,600,800".
+
+    Returns:
+        The parsed ScreenRegion.
+
+    Raises:
+        click.BadParameter: If value does not have exactly 4 comma-separated
+            integer components.
+    """
+    parts = value.split(",")
+    if len(parts) != 4:
+        raise click.BadParameter(
+            f'"{value}" は "x,y,width,height" 形式で指定してください。'
+        )
+    try:
+        x, y, width, height = (int(p) for p in parts)
+    except ValueError:
+        raise click.BadParameter(
+            f'"{value}" は整数のみで構成してください（例: "0,0,600,800"）。'
+        )
+    return ScreenRegion(x=x, y=y, width=width, height=height)
+
+
+def parse_click_point(value: str) -> tuple[int, int]:
+    """Parse a "x,y" string into an (x, y) integer tuple.
+
+    Args:
+        value: Comma-separated point string, e.g. "100,200".
+
+    Returns:
+        The parsed (x, y) tuple.
+
+    Raises:
+        click.BadParameter: If value does not have exactly 2 comma-separated
+            integer components.
+    """
+    parts = value.split(",")
+    if len(parts) != 2:
+        raise click.BadParameter(f'"{value}" は "x,y" 形式で指定してください。')
+    try:
+        x, y = (int(p) for p in parts)
+    except ValueError:
+        raise click.BadParameter(
+            f'"{value}" は整数のみで構成してください（例: "100,200"）。'
+        )
+    return (x, y)
+
+
+def sanitize_filename(name: str) -> str:
+    """Sanitize a book title into a safe filename component.
+
+    Strips NUL/control characters, replaces path separators (/, \\, :)
+    with "_", removes ".." traversal sequences, trims surrounding
+    whitespace, and caps the length. Falls back to "book" if nothing
+    usable remains.
+
+    Args:
+        name: Raw book title (untrusted; may come from the Kindle window
+            title or user input).
+
+    Returns:
+        A filename-safe string, never empty.
+    """
+    sanitized = "".join(ch for ch in name if ord(ch) >= 0x20 and ch != "\x7f")
+    sanitized = _PATH_SEPARATOR_CHARS.sub("_", sanitized)
+
+    while ".." in sanitized:
+        sanitized = sanitized.replace("..", "")
+
+    sanitized = sanitized.strip()
+    sanitized = sanitized[:_MAX_FILENAME_LENGTH]
+
+    return sanitized if sanitized else "book"
+
+
+@click.group()
+def cli() -> None:
+    """kindle2pdf: capture Kindle for Mac pages into a searchable PDF."""
+
+
+@cli.command()
+@click.option(
+    "--rect",
+    required=True,
+    callback=lambda ctx, param, value: parse_region(value),
+    help='キャリブレーション対象領域 "x,y,width,height"（pt, グローバル座標）。',
+)
+@click.option(
+    "--display",
+    type=int,
+    default=0,
+    show_default=True,
+    help="ディスプレイID。",
+)
+@click.option(
+    "--config",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=str(_DEFAULT_CONFIG_PATH),
+    show_default=True,
+    help="キャリブレーション設定ファイルの保存先。",
+)
+def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
+    """Kindleウィンドウのキャプチャ領域をキャリブレーションする。"""
+    store = ConfigStore(config)
+    calibrator = Calibrator(store)
+    try:
+        calibrator.calibrate(rect, display=display)
+    except InvalidRegionError as e:
+        raise click.ClickException(f"不正な領域指定です: {e}") from e
+    click.echo(f"キャリブレーションを保存しました: {config}")
+
+
+@cli.command()
+@click.option(
+    "--mode",
+    type=click.Choice([m.value for m in PageMode]),
+    required=True,
+    help="ページ方向（縦書き/横書き）。",
+)
+@click.option(
+    "--turn",
+    "turn_method",
+    type=click.Choice([t.value for t in TurnMethod]),
+    default=TurnMethod.KEY.value,
+    show_default=True,
+    help="ページめくり方法。",
+)
+@click.option(
+    "--turn-direction",
+    type=click.Choice([d.value for d in TurnDirection]),
+    default=TurnDirection.NEXT.value,
+    show_default=True,
+    help="ページめくり方向。",
+)
+@click.option(
+    "--click-point",
+    default=None,
+    callback=lambda ctx, param, value: parse_click_point(value)
+    if value is not None
+    else None,
+    help='クリック位置 "x,y"（--turn click 使用時は必須）。',
+)
+@click.option("--title", default=None, help="書名（未指定時はKindleウィンドウタイトルから取得）。")
+@click.option("--author", default=None, help="著者名。")
+@click.option(
+    "--output-dir",
+    default="./output",
+    show_default=True,
+    help="PDF/チェックポイントの出力先ディレクトリ。",
+)
+@click.option(
+    "--max-pages",
+    type=click.IntRange(min=1),
+    default=999,
+    show_default=True,
+    help="最大キャプチャページ数（安全弁）。",
+)
+@click.option(
+    "--stop-after",
+    type=click.IntRange(min=1),
+    default=2,
+    show_default=True,
+    help="連続で同一ページが検出された場合に終了するまでの回数。",
+)
+@click.option(
+    "--diff-threshold",
+    type=click.FloatRange(0, 1),
+    default=0.02,
+    show_default=True,
+    help="ページ差分判定のしきい値（0.0-1.0）。",
+)
+@click.option("--ocr", default="apple", show_default=True, help="使用するOCRエンジン。")
+@click.option("--optimize", is_flag=True, default=False, help="画像最適化を有効にする。")
+@click.option(
+    "--max-width",
+    type=click.IntRange(min=1),
+    default=None,
+    help="最適化時の最大幅（px）。",
+)
+@click.option("--grayscale", is_flag=True, default=False, help="最適化時にグレースケール化する。")
+@click.option(
+    "--jpeg-quality",
+    type=click.IntRange(1, 100),
+    default=80,
+    show_default=True,
+    help="最適化時のJPEG品質（1-100）。",
+)
+@click.option(
+    "--config",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=str(_DEFAULT_CONFIG_PATH),
+    show_default=True,
+    help="キャリブレーション設定ファイルの読み込み元。",
+)
+def run(
+    mode: str,
+    turn_method: str,
+    turn_direction: str,
+    click_point: tuple[int, int] | None,
+    title: str | None,
+    author: str | None,
+    output_dir: str,
+    max_pages: int,
+    stop_after: int,
+    diff_threshold: float,
+    ocr: str,
+    optimize: bool,
+    max_width: int | None,
+    grayscale: bool,
+    jpeg_quality: int,
+    config: Path,
+) -> None:
+    """キャリブレーション済みのKindleウィンドウをキャプチャしてPDFを生成する。"""
+    store = ConfigStore(config)
+    calibration = store.load_calibration()
+    if calibration is None:
+        raise click.ClickException(
+            "キャリブレーション未設定です。先に calibrate を実行してください。"
+        )
+    region, _display = calibration
+
+    turn_method_enum = TurnMethod(turn_method)
+    turn_direction_enum = TurnDirection(turn_direction)
+
+    if turn_method_enum == TurnMethod.CLICK and click_point is None:
+        raise click.ClickException(
+            "--turn click を指定する場合は --click-point が必須です。"
+        )
+
+    window = WindowController()
+
+    resolved_title = title
+    if resolved_title is None:
+        resolved_title = window.get_window_title()
+    if resolved_title is None:
+        resolved_title = "book"
+
+    sanitized_title = sanitize_filename(resolved_title)
+
+    optimize_config = OptimizeConfig(
+        enabled=optimize,
+        max_width=max_width,
+        grayscale=grayscale,
+        jpeg_quality=jpeg_quality,
+    )
+
+    run_config = RunConfig(
+        mode=PageMode(mode),
+        turn_method=turn_method_enum,
+        turn_direction=turn_direction_enum,
+        click_point=click_point,
+        title=sanitized_title,
+        author=author,
+        output_dir=output_dir,
+        max_pages=max_pages,
+        stop_after=stop_after,
+        diff_threshold=diff_threshold,
+        ocr=ocr,
+        optimize=optimize_config,
+    )
+
+    output_dir_path = Path(output_dir)
+    output_pdf = output_dir_path / f"{sanitized_title}.pdf"
+
+    window.activate()
+
+    pdf_writer = PdfWriter(output_pdf, resume=output_pdf.exists())
+    # Checkpoint is scoped by title (like the output PDF) so that processing a
+    # second book into the same --output-dir does not inherit the first book's
+    # resume state.
+    checkpoint = Checkpoint(output_dir_path / f".{sanitized_title}.checkpoint.json")
+    capturer = ScreenCapturer()
+    detector = PageDetector(threshold=diff_threshold)
+    ocr_engine = AppleVisionEngine()
+    optimizer = ImageOptimizer()
+
+    orchestrator = Orchestrator(
+        capturer=capturer,
+        detector=detector,
+        ocr=ocr_engine,
+        optimizer=optimizer,
+        pdf=pdf_writer,
+        window=window,
+        checkpoint=checkpoint,
+        region=region,
+    )
+
+    try:
+        orchestrator.run(run_config)
+    except (RuntimeError, subprocess.CalledProcessError) as e:
+        # Surface pipeline failures (zero pages, or screencapture/osascript
+        # exiting non-zero) as clean CLI errors rather than raw tracebacks,
+        # matching the error style used elsewhere in this command.
+        raise click.ClickException(str(e)) from e
+    finally:
+        # Release the PDF document handle even if the run raised mid-way.
+        pdf_writer.close()
+
+    click.echo(f"完了しました: {output_pdf}")
