@@ -1,0 +1,170 @@
+"""PDF writer that composes a searchable PDF page by page.
+
+Each page places the original capture image as the visible display layer and
+overlays the OCR text as an invisible text layer, so the resulting PDF is
+searchable/copyable while preserving the original page layout (ADR-003).
+"""
+
+import os
+from pathlib import Path
+
+import fitz
+
+from kindle2pdf.models import OcrResult
+
+# Builtin CJK font name for fitz.Page.insert_text/insert_textbox. PyMuPDF ships
+# this font internally, so no external font file is required, and it is what
+# makes Japanese text extractable via get_text() after an invisible insertion
+# (verified via PoC; see ADR-003).
+_CJK_FONTNAME = "japan"
+
+# render_mode=3 draws text with neither fill nor stroke, i.e. invisible while
+# still being present in the PDF's text layer for search/copy/extraction.
+_INVISIBLE_RENDER_MODE = 3
+
+# Minimum clamp (pt) for font size and glyph placement so that extreme
+# px->pt downscaling never produces a zero-sized (and thus invalid) insertion.
+_MIN_PT = 1
+
+
+class PdfWriter:
+    """Builds a searchable PDF by appending image + invisible-text pages."""
+
+    def __init__(self, output_path: Path, resume: bool = False) -> None:
+        """Create a new PdfWriter.
+
+        Args:
+            output_path: Destination PDF path.
+            resume: If True and output_path already exists, reopen it and
+                append further pages. If the file does not exist, behaves
+                like a fresh document.
+        """
+        self.output_path = Path(output_path)
+        self.output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        if resume and self.output_path.exists():
+            self._doc = fitz.open(self.output_path)
+            self._file_backed = True
+        else:
+            self._doc = fitz.open()
+            self._file_backed = False
+
+    def add_page(
+        self,
+        image_bytes: bytes,
+        page_size_pt: tuple[float, float],
+        ocr_result: OcrResult,
+        ocr_image_px_size: tuple[int, int],
+    ) -> None:
+        """Append a new page with a display-layer image and invisible OCR text.
+
+        Args:
+            image_bytes: Encoded image (PNG/JPEG) for the visible layer,
+                stretched to cover the full page without letterboxing.
+            page_size_pt: (width, height) of the new page in pt.
+            ocr_result: OCR words (px, ocr_image_px_size-relative bboxes) to
+                overlay as invisible, extractable text.
+            ocr_image_px_size: (width, height) in px of the image the OCR was
+                run against; used to compute the px->pt scale factor.
+
+        Raises:
+            ValueError: If ocr_image_px_size width or height is zero (would
+                cause division by zero in scale calculation).
+        """
+        page_width_pt, page_height_pt = page_size_pt
+        ocr_px_width, ocr_px_height = ocr_image_px_size
+
+        # Validate OCR image dimensions to avoid zero-division.
+        if ocr_px_width <= 0 or ocr_px_height <= 0:
+            raise ValueError(
+                f"ocr_image_px_size must have positive width and height, "
+                f"got ({ocr_px_width}, {ocr_px_height})"
+            )
+
+        page = self._doc.new_page(width=page_width_pt, height=page_height_pt)
+        page.insert_image(
+            fitz.Rect(0, 0, page_width_pt, page_height_pt),
+            stream=image_bytes,
+            keep_proportion=False,
+        )
+
+        scale_x = page_width_pt / ocr_px_width
+        scale_y = page_height_pt / ocr_px_height
+
+        for word in ocr_result.words:
+            bbox = word.bbox
+            x_pt = round(bbox.x * scale_x)
+            y_pt = round(bbox.y * scale_y)
+            font_size_pt = max(_MIN_PT, round(bbox.height * scale_y))
+
+            # insert_text's origin is the baseline-left of the first glyph,
+            # while bbox.y is the top of the word's box, so the baseline is
+            # offset down by the (clamped) font size.
+            page.insert_text(
+                (x_pt, y_pt + font_size_pt),
+                word.text,
+                fontsize=font_size_pt,
+                fontname=_CJK_FONTNAME,
+                render_mode=_INVISIBLE_RENDER_MODE,
+            )
+
+        # On first add_page, convert from in-memory to file-backed document
+        # so that subsequent _persist() calls use incremental save.
+        if not self._file_backed:
+            self._doc.save(self.output_path)
+            self._doc.close()
+            self._doc = fitz.open(self.output_path)
+            self._file_backed = True
+
+        self._persist()
+
+    def page_count(self) -> int:
+        """Return the current number of pages in the document."""
+        return self._doc.page_count
+
+    def finalize(self, title: str | None, author: str | None) -> None:
+        """Set PDF metadata, persist final state, and close the document.
+
+        Args:
+            title: PDF Title metadata. Left unchanged if None.
+            author: PDF Author metadata. Left unchanged if None.
+        """
+        metadata = dict(self._doc.metadata)
+        if title is not None:
+            metadata["title"] = title
+        if author is not None:
+            metadata["author"] = author
+        self._doc.set_metadata(metadata)
+
+        self._persist()
+        self._doc.close()
+
+    def _persist(self) -> None:
+        """Save the document to disk using incremental append.
+
+        After the first add_page(), the document is file-backed (opened from
+        self.output_path), so incremental save appends changes without rewriting
+        the entire file. This ensures durability and efficiency.
+
+        If incremental save fails (e.g., on a repaired or damaged PDF),
+        falls back to full save via tmp file + atomic replace.
+        """
+        if self._file_backed:
+            # Try incremental save to append changes to the existing PDF.
+            # encryption=fitz.PDF_ENCRYPT_KEEP preserves any existing encryption.
+            try:
+                self._doc.save(
+                    self.output_path,
+                    incremental=True,
+                    encryption=fitz.PDF_ENCRYPT_KEEP,
+                )
+            except Exception:
+                # Fallback to full save if incremental fails (e.g., repaired file,
+                # unsupported PDF version, etc.). Use tmp+replace for atomicity.
+                tmp_path = self.output_path.with_name(self.output_path.name + ".tmp")
+                self._doc.save(tmp_path)
+                os.replace(tmp_path, self.output_path)
+        else:
+            # Should not reach here: add_page() converts to file-backed before
+            # calling _persist(). But provide fallback just in case.
+            self._doc.save(self.output_path)
