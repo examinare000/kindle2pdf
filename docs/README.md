@@ -27,11 +27,12 @@ Kindle for Mac を自動キャプチャ・OCR し、検索可能 PDF（原本画
 | ADR | `adr/001`〜`adr/005` | OCR/実行モデル/PDF形式/実装言語/キャプチャ方式の決定 |
 | 運用 | `operations/setup-and-usage.md` | 権限・セットアップ・利用手順・トラブルシューティング |
 
-## 関連（作業領域・経緯）
+## 関連（作業領域）
 
 | パス | 内容 |
 |------|------|
-| `superpowers/specs/2026-07-02-kindle2pdf-design.md` | ブレインストーミングで合意した基本設計（経緯記録） |
 | `superpowers/plans/2026-07-02-kindle2pdf.md` | TDD ベースの実装計画（14 タスク・方針レベル） |
 
+> 設計の正本は `design/` に一本化した。旧 `superpowers/specs/`（ブレインストーミング段階の
+> 基本設計）は本詳細設計へ統合し退役済み（経緯は git 履歴を参照）。
 > 用語・データ契約の正本は `tech/data-contracts.md`。各設計書はここで定義した型名・座標系規約を参照する。
