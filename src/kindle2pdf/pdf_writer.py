@@ -137,7 +137,17 @@ class PdfWriter:
         self._doc.set_metadata(metadata)
 
         self._persist()
-        self._doc.close()
+        self.close()
+
+    def close(self) -> None:
+        """Close the underlying document if still open. Idempotent.
+
+        Safe to call after finalize() (already closed) and from a caller's
+        `finally` block to release the fitz handle when the run raises before
+        finalize() is reached.
+        """
+        if self._doc is not None and not self._doc.is_closed:
+            self._doc.close()
 
     def _persist(self) -> None:
         """Save the document to disk using incremental append.

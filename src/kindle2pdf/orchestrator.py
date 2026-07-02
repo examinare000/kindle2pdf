@@ -80,7 +80,11 @@ class Orchestrator:
             RuntimeError: If the run ends with zero pages in the PDF, which
                 would otherwise finalize an empty/invalid document.
         """
-        output_pdf = f"{config.output_dir}/{config.title or 'book'}.pdf"
+        # Single source of truth for the output path: the injected PdfWriter
+        # already owns it (cli.py builds it once). Recomputing it from
+        # RunConfig here would risk silent drift from the real file if the
+        # naming rule changes.
+        output_pdf = str(self._pdf.output_path)
         pages_done_at_start = self._resolve_pages_done_at_start()
         page_size_pt = (self._region.width, self._region.height)
 
@@ -144,6 +148,11 @@ class Orchestrator:
             )
 
         self._pdf.finalize(config.title, config.author)
+        # The book is complete: clear the checkpoint so a later run over the
+        # same output dir/title does not inherit this run's pages_done /
+        # last_page_sha (which would trip the resume-integrity warning and
+        # skew the cumulative max_pages baseline).
+        self._checkpoint.clear()
 
     def _resolve_pages_done_at_start(self) -> int:
         """Validate resume state consistency and pick a safe starting count.

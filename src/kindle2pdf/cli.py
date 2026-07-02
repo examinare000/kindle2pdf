@@ -7,6 +7,7 @@ capture region) and `run` (drive the capture -> OCR -> PDF pipeline).
 """
 
 import re
+import subprocess
 from pathlib import Path
 
 import click
@@ -311,7 +312,10 @@ def run(
     window.activate()
 
     pdf_writer = PdfWriter(output_pdf, resume=output_pdf.exists())
-    checkpoint = Checkpoint(output_dir_path / ".checkpoint.json")
+    # Checkpoint is scoped by title (like the output PDF) so that processing a
+    # second book into the same --output-dir does not inherit the first book's
+    # resume state.
+    checkpoint = Checkpoint(output_dir_path / f".{sanitized_title}.checkpoint.json")
     capturer = ScreenCapturer()
     detector = PageDetector(threshold=diff_threshold)
     ocr_engine = AppleVisionEngine()
@@ -328,6 +332,15 @@ def run(
         region=region,
     )
 
-    orchestrator.run(run_config)
+    try:
+        orchestrator.run(run_config)
+    except (RuntimeError, subprocess.CalledProcessError) as e:
+        # Surface pipeline failures (zero pages, or screencapture/osascript
+        # exiting non-zero) as clean CLI errors rather than raw tracebacks,
+        # matching the error style used elsewhere in this command.
+        raise click.ClickException(str(e)) from e
+    finally:
+        # Release the PDF document handle even if the run raised mid-way.
+        pdf_writer.close()
 
     click.echo(f"完了しました: {output_pdf}")
