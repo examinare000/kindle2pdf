@@ -71,10 +71,10 @@
 ### OcrWord / OcrResult
 | 型 | フィールド | 説明 |
 |----|-----------|------|
-| OcrWord | text: str | 認識テキスト（語/行単位） |
-| OcrWord | bbox: Rect | 画像ピクセル座標・左上原点 |
-| OcrWord | confidence: float | 信頼度（0.0〜1.0） |
-| OcrResult | words: list[OcrWord] | 認識語（**読み順にソート済み**。§縦書き参照） |
+| OcrWord | text: str | 認識テキスト。HORIZONTAL では語/行単位、VERTICAL（LiveText）では 1 列分の文字群 |
+| OcrWord | bbox: Rect | 画像ピクセル座標・左上原点。VERTICAL では列（縦長 bbox） |
+| OcrWord | confidence: float | 信頼度（0.0〜1.0）。VERTICAL（LiveText）では常に 1.0 |
+| OcrResult | words: list[OcrWord] | 認識語（**読み順にソート済み**：HORIZONTAL は上→下・左→右、VERTICAL は右列→左列→列内上→下） |
 | OcrResult | full_text（導出） | words のテキストを改行連結した全文 |
 
 ### OptimizeConfig
@@ -88,9 +88,9 @@
 ### RunConfig
 | フィールド | 型 | 既定 | 説明 |
 |-----------|----|------|------|
-| mode | PageMode | （必須） | 縦/横 |
-| turn_method | TurnMethod | key | 送り手段 |
-| turn_direction | TurnDirection | next | 送り方向 |
+| mode | PageMode | （必須） | 書籍の綴じ方向（VERTICAL=右綴じ縦書き / HORIZONTAL=左綴じ横書き）。OCR バックエンド と物理キーコードも mode が決定する |
+| turn_method | TurnMethod | key | ページ送り手段 |
+| turn_direction | TurnDirection | next | ページ送り**論理方向**（next=読み進める / prev=読み戻す）。物理矢印キーは mode が自動決定（VERTICAL では next=左矢印、HORIZONTAL では next=右矢印） |
 | click_point | (int,int) \| null | null | `turn_method=click` 時の送りクリック座標（pt・グローバル）。click 指定時は必須 |
 | title | str \| null | null | 書名（PDF メタ・ファイル名） |
 | author | str \| null | null | 著者（PDF メタ） |

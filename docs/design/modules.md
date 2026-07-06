@@ -39,24 +39,38 @@
 - **テスト観点**: 抽象は直接インスタンス化不可、Fake の返却。
 
 ## ocr/apple_vision（AppleVisionEngine）
-- **責務**: `ocrmac`(Apple Vision) を `OcrEngine` に適合。既定言語は日本語優先。**認識結果を読み順にソートしてから返す**。
-- **契約**: `recognize(image, mode) -> OcrResult`。純粋関数 `normalized_to_rect(bbox, img_w, img_h) -> Rect`（正規化・左下原点 → px 左上原点）。純粋関数 `sort_reading_order(words, mode) -> list[OcrWord]`。
-- **設計**: `ocrmac` は遅延 import（非 macOS での import 失敗回避）。Vision の返却順は保証がないため、`horizontal` は上→下・左→右、`vertical` は列（x 降順）→列内上→下でソートする。座標変換・ソートは純粋関数として単体テスト、実 OCR は手動 E2E。
-- **エラー処理**: OCR 失敗語はスキップまたは低信頼度として扱い、ページ処理は継続。
-- **テスト観点**: `normalized_to_rect` の Y 反転・スケール（既知入力→期待 Rect）、`sort_reading_order` が縦書きで右列→左列・列内上→下に整列（AI 連携時の全文品質を担保）。
+- **責務**: `ocrmac` の適切なバックエンド選択（`mode` 依存）と適合。既定言語は日本語優先。**認識結果を読み順にソートしてから返す**。
+- **契約**: `recognize(image, mode) -> OcrResult`。純粋関数 `_recognize_raw(image, languages, mode) -> list[...]` で backend dispatch。純粋関数 `normalized_to_rect(bbox, img_w, img_h) -> Rect`（正規化・左下原点 → px 左上原点）。純粋関数 `sort_reading_order(words, mode) -> list[OcrWord]`。
+- **設計**:
+  - `_recognize_raw` で `mode` に応じて backend を選択:
+    - **VERTICAL** (`mode == PageMode.VERTICAL`): `ocrmac.OCR(image, framework="livetext", language_preference=languages, unit="line").recognize()`。LiveText は各縦列を 1 行として認識。**macOS Sonoma 以降必須**（ocrmac がそれ以前で ImportError）。
+    - **HORIZONTAL** (default): `ocrmac.OCR(image, language_preference=languages).recognize()`。Vision framework。
+  - Vision の返却順は保証がないため、結果をソート:
+    - `horizontal`: 上→下・左→右（y → x）。
+    - `vertical`: 列単位（x 降順、右から左へ）→列内上→下（各列内で y）。
+  - 座標変換・ソートは純粋関数として単体テスト、実 OCR は手動 E2E。
+- **エラー処理**: VERTICAL で ocrmac ImportError（pre-Sonoma）は例外伝播（silent fallback で空 PDF になることを避ける）。OCR 失敗語はスキップまたは低信頼度として扱い、ページ処理は継続。
+- **テスト観点**: backend 選択の正確性（VERTICAL→LiveText / HORIZONTAL→Vision）、`normalized_to_rect` の Y 反転・スケール（既知入力→期待 Rect）、`sort_reading_order` が縦書きで右列→左列・列内上→下に整列（AI 連携時の全文品質を担保）。
 
 ## pdf_writer
-- **責務**: ページごとに画像を表示層、OCR テキストを不可視層に重ねて追記し、メタデータを付けて保存。**px→pt 変換とページ pt サイズの決定**を担う。
-- **契約**: コンストラクタで新規/再開モードを受け取る（新規=空ドキュメント、再開=既存 PDF を再オープン）。`add_page(image_bytes, page_size_pt: (w,h), ocr_result: OcrResult, ocr_image_px_size: (w,h))` / `page_count() -> int` / `finalize(title, author)`。
+- **責務**: ページごとに画像を表示層、OCR テキストを不可視層に重ねて追記し、メタデータを付けて保存。**px→pt 変換とページ pt サイズの決定**を担う。mode 依存のテキスト配置（縦書き対応）も実装。
+- **契約**: コンストラクタで新規/再開モードを受け取る（新規=空ドキュメント、再開=既存 PDF を再オープン）。`add_page(image_bytes, page_size_pt: (w,h), ocr_result: OcrResult, ocr_image_px_size: (w,h), mode: PageMode)` / `page_count() -> int` / `finalize(title, author)`。純粋関数 `insert_spec_for(word, scale_x, scale_y, mode) -> ((x_pt, y_pt), fontsize_pt, rotate)`。
 - **設計**:
-  - ページは `page_size_pt`（= キャリブレーション領域の pt）で作る。テキストは倍率 `s = page_pt/ocr_px` で配置し、フォント/幅/高さは最小 1pt にクランプ。
+  - ページは `page_size_pt`（= キャリブレーション領域の pt）で作る。テキストは倍率 `s = page_pt/ocr_px` で配置。
+  - **縦書き対応** (`mode == PageMode.VERTICAL`):
+    - 縦長 bbox（height > width）かつ 2 文字以上（列判定）の OCR 語に対して、`insert_spec_for` が特別配置を計算:
+      - `rotate=270`: テキストが上から下へ流れるように配置。
+      - `fontsize = height_pt / len(word.text)`: グリフピッチが実列幅と一致（ページ外クリップ防止）。
+      - `origin = (x_pt, y_pt)`: bbox の左上コーナー（rotate=270 下でグリフが +x 方向に伸びるため、水平配置と同じ規約）。
+    - それ以外（横書きラベル、1 文字）は従来の horizontal 配置（rotate=0）。
+  - フォント/幅/高さは最小 1pt にクランプ（px→pt 極度の縮小対策）。
   - **永続化タイミング**: `add_page` ごとに **PyMuPDF の incremental save** でディスクへ反映し、
     全体の再シリアライズ（O(n²) I/O）を避ける。新規文書は初回のみフル保存して file-backed 化し、
     以降は incremental で差分のみ追記（`save(path, incremental=True, encryption=PDF_ENCRYPT_KEEP)`）。
     incremental save は追記型のため、途中クラッシュ時も直前の有効な startxref までは読める。
   - 日本語は組込み CJK フォント。挿入語が抽出できない場合は TextWriter/Font 方式へ切替（抽出可能となる方式を採用）。実装着手前に「1 ページ・日本語 CJK・不可視」の最小 PoC で実 PDF ビューアでの検索可否を確認（ADR-003）。
 - **エラー処理**: 保存先ディレクトリを生成。書き込み失敗は上位へ伝播。再開モードで既存 PDF が壊れている/開けない場合は明示エラー。
-- **テスト観点**: 保存後に不可視テキストが `get_text` で抽出できる、メタ Title 設定、複数ページ追記、`page_count` が実ページ数を返す、極端な px→pt 縮小でフォント/bbox が 0 にならない。
+- **テスト観点**: 保存後に不可視テキストが `get_text` で抽出できる、メタ Title 設定、複数ページ追記、`page_count` が実ページ数を返す、極端な px→pt 縮小でフォント/bbox が 0 にならない、縦書き列が rotate=270・正しい fontsize で配置・抽出・検索可能（実 PDF ビューアでの確認含む）。
 
 ## checkpoint
 - **責務**: 追記済みページ数・出力先・最終ページ画像ハッシュを記録し再開位置を返す。
@@ -72,11 +86,16 @@
 - **テスト観点**: コマンドに領域(pt)・出力パスを含む、subprocess モックで画像返却。実キャプチャ（Retina での px≠pt 確認含む）は手動 E2E。
 
 ## window_controller（外部境界）
-- **責務**: Kindle の前面化、ウィンドウタイトル取得、ページ送り（キー送出/クリック、方向対応）。
-- **契約**: `activate()` / `get_window_title() -> str | None` / `turn_page(method, direction, click_point)` / 純粋関数 `key_code_for(direction) -> int`（NEXT=124 →、PREV=123 ←）/ 純粋関数 `clean_window_title(raw) -> str`（末尾の " - Kindle" 等を除去）。
-- **設計**: `click_point` は pt・グローバル座標。タイトル取得失敗時は `None`（呼び出し側が既定名にフォールバック）。
+- **責務**: Kindle の前面化、ウィンドウタイトル取得、ページ送り（キー送出/クリック、綴じ方向対応）。
+- **契約**: `activate()` / `get_window_title() -> str | None` / `turn_page(method, direction, mode, click_point)` / 純粋関数 `key_code_for(direction, mode) -> int` / 純粋関数 `clean_window_title(raw) -> str`（末尾の " - Kindle" 等を除去）。
+- **設計**:
+  - `key_code_for(direction, mode)` は mode 依存のキーコード対応:
+    - **HORIZONTAL** (left-bound): `NEXT=124`(→)、`PREV=123`(←)。従来通り。
+    - **VERTICAL** (right-bound): `NEXT=123`(←)、`PREV=124`(→)。右から左へ読む綴じ方向に対応。
+  - `turn_page(method, direction, mode, click_point)` は method を分岐し、key 送出時に mode 別キーコードを使用、click 時に click_point を適用。
+  - `click_point` は pt・グローバル座標。タイトル取得失敗時は `None`（呼び出し側が既定名にフォールバック）。
 - **エラー処理**: CLICK で `click_point` 未指定は `ValueError`。外部ツール失敗は例外。
-- **テスト観点**: キーコード対応、method 分岐（osascript/cliclick）と引数、click_point 欠如エラー、`clean_window_title` の整形。実操作・実タイトル取得は手動 E2E。
+- **テスト観点**: mode 別キーコード対応（HORIZONTAL/VERTICAL 両方）、method 分岐（osascript/cliclick）と引数、click_point 欠如エラー、`clean_window_title` の整形。実操作・実タイトル取得は手動 E2E。
 
 ## calibrator
 - **責務**: `ScreenRegion` の妥当性検証後に ConfigStore へ保存。
