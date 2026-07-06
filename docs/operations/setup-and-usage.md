@@ -41,8 +41,8 @@
 |------|------|------|
 | 1 | Kindle for Mac で対象書籍を開く | フルスクリーン/イマーシブ表示で UI を減らすと綺麗に取れる |
 | 2 | 本文領域の座標を確認 | `Cmd+Shift+4` でドラッグ中に表示される「左上 x,y」と「幅×高さ」を控える |
-| 3 | キャリブレーション | `calibrate --rect "x,y,w,h"`（必要に応じ `--display`）で矩形を保存 |
-| 4 | 自動処理 | `run --mode vertical --title "書名"` 等で開始。縦/横は書籍に合わせる |
+| 3 | キャリブレーション | `uv run kindle2pdf calibrate --rect "x,y,w,h"`（必要に応じ `--display`）で矩形を保存 |
+| 4 | 自動処理 | `uv run kindle2pdf run --mode vertical --title "書名"` 等で開始。縦/横は書籍に合わせる |
 | 5 | 完了確認 | `output/<書名>.pdf` を PDF ビューアで開き、日本語検索・選択を確認 |
 
 ### 主なオプション（run）
