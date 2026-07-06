@@ -334,10 +334,11 @@ def run(
 
     try:
         orchestrator.run(run_config)
-    except (RuntimeError, subprocess.CalledProcessError) as e:
-        # Surface pipeline failures (zero pages, or screencapture/osascript
-        # exiting non-zero) as clean CLI errors rather than raw tracebacks,
-        # matching the error style used elsewhere in this command.
+    except (RuntimeError, subprocess.CalledProcessError, ValueError) as e:
+        # Surface pipeline failures (Quartz capture failures, calibration stale,
+        # zero pages, or subprocess exiting non-zero) as clean CLI errors rather
+        # than raw tracebacks, matching the error style used elsewhere in this
+        # command.
         raise click.ClickException(str(e)) from e
     finally:
         # Release the PDF document handle even if the run raised mid-way.
