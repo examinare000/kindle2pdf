@@ -8,6 +8,7 @@ pure and independently testable (see tests/test_orchestrator.py).
 """
 
 import hashlib
+import math
 import time
 import warnings
 from typing import Callable, Optional
@@ -20,6 +21,11 @@ from kindle2pdf.models import RunConfig, ScreenRegion
 # Kindle page-turn animation to settle. Overridden with a no-op in tests via
 # the injected `sleep` callable.
 _STABILIZE_POLL_INTERVAL_SECONDS = 0.3
+
+# Wait between passive focus-recovery polls (see _recover_focus). Kept
+# coarser than the stabilization poll interval since regaining focus is a
+# user-timescale action, not an animation to catch mid-frame.
+_FOCUS_POLL_INTERVAL_SECONDS = 2.0
 
 
 class Orchestrator:
@@ -110,8 +116,23 @@ class Orchestrator:
         same_streak = 0
         prev_sha = self._checkpoint.last_page_sha()
 
+        # Initial overlay defense: park the cursor away from the capture
+        # region before the first capture, in case a stray cursor/tooltip
+        # overlay is sitting in frame from a previous window interaction.
+        self._window.park_cursor(self._region)
+
         while pages_done_at_start + local_pages < config.max_pages:
             settled = self._capture_settled()
+
+            if not self._window.is_frontmost():
+                # The settled frame above may reflect a page turn that
+                # silently failed while Kindle wasn't frontmost (the bug
+                # this gate exists to fix: a focus-loss induced empty turn
+                # must never be compared/committed, or it gets mistaken for
+                # the end of the book). Discard it unconditionally and
+                # recover before capturing again.
+                self._recover_focus(config)
+                continue
 
             # On resume, prevent double-appending the last page from the
             # interrupted run if it's still displayed (turn hasn't progressed yet).
@@ -140,6 +161,15 @@ class Orchestrator:
                 same_streak += 1
                 if same_streak >= config.stop_after:
                     break
+                if same_streak == 1:
+                    # One-shot recovery for the residual case where Kindle
+                    # was frontmost (the gate above passed) but the
+                    # physical key press still didn't register -- e.g. an
+                    # overlay stole the keystroke. Only tried once per
+                    # streak; if it keeps failing, stop_after still governs
+                    # termination as before.
+                    self._window.activate()
+                    self._window.park_cursor(self._region)
                 self._window.turn_page(
                     config.turn_method,
                     config.turn_direction,
@@ -188,6 +218,55 @@ class Orchestrator:
         # last_page_sha (which would trip the resume-integrity warning and
         # skew the cumulative max_pages baseline).
         self._checkpoint.clear()
+
+    def _recover_focus(self, config: RunConfig) -> None:
+        """Handle Kindle losing frontmost focus mid-scan.
+
+        Tries automatic reactivation first (covers accidental, momentary
+        focus steals with no user impact). If that fails, warns once and
+        falls back to passive polling -- checking `is_frontmost()` only,
+        never calling `activate()` during the poll -- so a user
+        intentionally switching to another app isn't fought for focus.
+        Only once focus is confirmed back does this method reactivate and
+        park the cursor before returning control to the caller, which
+        re-captures from scratch.
+
+        Args:
+            config: The active run's configuration, for
+                `focus_timeout_seconds`.
+
+        Raises:
+            RuntimeError: If focus does not return within
+                `config.focus_timeout_seconds` (measured in poll counts,
+                not wall-clock time, so it's deterministic under an
+                injected no-op `sleep`).
+        """
+        if self._window.ensure_frontmost():
+            self._window.park_cursor(self._region)
+            return
+
+        warnings.warn(
+            "Kindle is not frontmost; scan paused. Bring Kindle to the "
+            "front to resume automatically (aborting after "
+            f"{config.focus_timeout_seconds:.0f}s if it does not).",
+            stacklevel=2,
+        )
+
+        max_polls = math.ceil(
+            config.focus_timeout_seconds / _FOCUS_POLL_INTERVAL_SECONDS
+        )
+        for _ in range(max_polls):
+            self._sleep(_FOCUS_POLL_INTERVAL_SECONDS)
+            if self._window.is_frontmost():
+                self._window.activate()
+                self._window.park_cursor(self._region)
+                return
+
+        raise RuntimeError(
+            "Kindle did not return to the front within "
+            f"{config.focus_timeout_seconds:.0f} seconds; aborting. The "
+            "checkpoint is preserved; rerun to resume."
+        )
 
     def _resolve_pages_done_at_start(self) -> int:
         """Validate resume state consistency and pick a safe starting count.
