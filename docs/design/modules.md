@@ -1,7 +1,7 @@
 # 詳細設計: モジュール
 
 - 対象読者: 開発者・AI エージェント
-- 最終更新日: 2026-07-02
+- 最終更新日: 2026-07-06
 - 関連: `architecture.md` / `pipeline-and-states.md` / `../tech/data-contracts.md`
 
 各モジュールを「責務 / インターフェース契約 / 依存 / エラー処理 / テスト観点」で示す。
@@ -86,7 +86,7 @@
 ## orchestrator
 - **責務**: 依存注入された各モジュールでパイプライン（`pipeline-and-states.md`）を回す。終端・重複・中断復帰・安全弁を適用。
 - **契約**: コンストラクタで `capturer / detector / ocr / optimizer / pdf / window / checkpoint / region` を受け取り、`run(config: RunConfig)` を実行。`stop_after`・`diff_threshold` は `RunConfig` から取得。
-- **再開時の整合性検証**: 起動時に `checkpoint.pages_done()` と `pdf.page_count()`（既存 PDF）を突き合わせ、不一致なら警告し安全側に調停（小さい方に揃える／中止）。`last_page_sha` と現在キャプチャの照合で表示位置ズレを検出したら警告する。
+- **再開時の整合性検証**: 起動時に `checkpoint.pages_done()` と `pdf.page_count()`（既存 PDF）を突き合わせ、不一致なら警告し安全側に調停（小さい方を採用）。再開直後のキャプチャが `last_page_sha` と一致した場合は「送り未完」とみなし**再追記せずページ送りして続行**する（最終ページの二重追記防止。警告は出さない）。表示位置の大ズレは自動判定しない（運用手順で担保。`pipeline-and-states.md` §5）。
 - **安全弁の累積判定**: ループ条件は `pages_done_at_start + local_pages < max_pages`（再開を跨いでも上限が有効）。
 - **0 ページ防止**: 1 ページも追記せず終端した場合は空 PDF を生成せずエラー終了する。
 - **依存が満たすメソッド契約**: `capturer.capture(region)` / `detector.is_same_page(a,b)`・`is_stable(frames)` / `ocr.recognize(img,mode)` / `optimizer.to_bytes(img,cfg)` / `pdf.add_page(bytes,page_pt,result,ocr_px)`・`page_count()`・`finalize(title,author)` / `window.turn_page(method,direction,point)` / `checkpoint.record(n,path,sha)`・`pages_done()`・`last_page_sha()`。
