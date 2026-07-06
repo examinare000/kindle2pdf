@@ -136,9 +136,10 @@ class TestAppleVisionEngine:
             ("Right2", 0.92, (0.8, 0.1, 0.1, 0.1)),
         ]
 
-        def fake_recognize_raw(img, languages):
+        def fake_recognize_raw(img, languages, mode):
             assert img is image
             assert languages == ["ja-JP", "en-US"]
+            assert mode == PageMode.VERTICAL
             return raw_results
 
         monkeypatch.setattr(apple_vision, "_recognize_raw", fake_recognize_raw)
@@ -156,7 +157,7 @@ class TestAppleVisionEngine:
         image = Image.new("RGB", (100, 100))
         captured = {}
 
-        def fake_recognize_raw(img, languages):
+        def fake_recognize_raw(img, languages, mode):
             captured["languages"] = languages
             return []
 
@@ -170,9 +171,90 @@ class TestAppleVisionEngine:
     def test_recognize_empty_result(self, monkeypatch) -> None:
         image = Image.new("RGB", (100, 100))
 
-        monkeypatch.setattr(apple_vision, "_recognize_raw", lambda img, languages: [])
+        monkeypatch.setattr(
+            apple_vision, "_recognize_raw", lambda img, languages, mode: []
+        )
 
         engine = AppleVisionEngine()
         result = engine.recognize(image, PageMode.HORIZONTAL)
 
         assert result.words == []
+
+
+class TestRecognizeRawDispatch:
+    """Tests for _recognize_raw's mode-based dispatch to the underlying
+    ocrmac OCR backend.
+
+    Apple's Vision framework (the HORIZONTAL/default path) cannot recognize
+    vertical Japanese prose and returns zero results (observed empirically).
+    LiveText, selected via framework="livetext", correctly recognizes
+    vertical columns when given unit="line" (one recognized line per
+    column). This is only exercised for VERTICAL mode so the proven
+    HORIZONTAL path is left untouched.
+
+    ocrmac is imported inside the function (not at module level) to avoid
+    requiring it at import time in environments without it installed, so
+    the fake module is injected into sys.modules for these tests.
+    """
+
+    def _install_fake_ocrmac(self, monkeypatch, recognize_return=None):
+        """Install a fake `ocrmac.ocrmac` module in sys.modules and return
+        the list that records each OCR(...) call's kwargs."""
+        import sys
+        import types
+
+        calls = []
+
+        class _FakeOCR:
+            def __init__(self, image, **kwargs):
+                calls.append({"image": image, **kwargs})
+
+            def recognize(self):
+                return recognize_return if recognize_return is not None else []
+
+        fake_ocrmac_inner = types.ModuleType("ocrmac.ocrmac")
+        fake_ocrmac_inner.OCR = _FakeOCR
+        fake_ocrmac_pkg = types.ModuleType("ocrmac")
+        fake_ocrmac_pkg.ocrmac = fake_ocrmac_inner
+
+        monkeypatch.setitem(sys.modules, "ocrmac", fake_ocrmac_pkg)
+        monkeypatch.setitem(sys.modules, "ocrmac.ocrmac", fake_ocrmac_inner)
+
+        return calls
+
+    def test_vertical_dispatches_to_livetext_line_unit(self, monkeypatch) -> None:
+        """VERTICAL mode selects framework="livetext", unit="line"."""
+        calls = self._install_fake_ocrmac(monkeypatch)
+        image = Image.new("RGB", (100, 100))
+
+        apple_vision._recognize_raw(image, ["ja-JP"], PageMode.VERTICAL)
+
+        assert len(calls) == 1
+        assert calls[0]["image"] is image
+        assert calls[0]["language_preference"] == ["ja-JP"]
+        assert calls[0]["framework"] == "livetext"
+        assert calls[0]["unit"] == "line"
+
+    def test_horizontal_dispatches_to_default_vision_framework(self, monkeypatch) -> None:
+        """HORIZONTAL mode keeps the original vision-framework call shape,
+        with no framework/unit kwargs."""
+        calls = self._install_fake_ocrmac(monkeypatch)
+        image = Image.new("RGB", (100, 100))
+
+        apple_vision._recognize_raw(image, ["ja-JP"], PageMode.HORIZONTAL)
+
+        assert len(calls) == 1
+        assert calls[0]["image"] is image
+        assert calls[0]["language_preference"] == ["ja-JP"]
+        assert "framework" not in calls[0]
+        assert "unit" not in calls[0]
+
+    def test_vertical_returns_livetext_recognize_result(self, monkeypatch) -> None:
+        """The raw (text, confidence, bbox) tuples from LiveText pass through unchanged."""
+        expected = [("縦書き", 1.0, (0.1, 0.1, 0.2, 0.6))]
+        self._install_fake_ocrmac(monkeypatch, recognize_return=expected)
+        image = Image.new("RGB", (100, 100))
+
+        result = apple_vision._recognize_raw(image, ["ja-JP"], PageMode.VERTICAL)
+
+        assert result == expected

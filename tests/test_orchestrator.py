@@ -110,10 +110,10 @@ class SpyPdf:
         self.finalize_calls: list[tuple] = []
 
     def add_page(
-        self, image_bytes, page_size_pt, ocr_result, ocr_image_px_size
+        self, image_bytes, page_size_pt, ocr_result, ocr_image_px_size, mode
     ) -> None:
         self.add_page_calls.append(
-            (image_bytes, page_size_pt, ocr_result, ocr_image_px_size)
+            (image_bytes, page_size_pt, ocr_result, ocr_image_px_size, mode)
         )
         self._page_count += 1
 
@@ -130,8 +130,8 @@ class SpyWindow:
     def __init__(self) -> None:
         self.turn_page_calls: list[tuple] = []
 
-    def turn_page(self, method, direction, click_point) -> None:
-        self.turn_page_calls.append((method, direction, click_point))
+    def turn_page(self, method, direction, mode, click_point) -> None:
+        self.turn_page_calls.append((method, direction, mode, click_point))
 
 
 class SpyCheckpoint:
@@ -515,6 +515,94 @@ class TestOrchestratorTwoStageRevalidation:
 
         # Two pages should be added before termination.
         assert len(pdf.add_page_calls) == 2
+
+
+class TestOrchestratorModePropagationToWindow:
+    """config.mode must reach every turn_page call site: the resume
+    duplicate-skip path, the same-page discard path, and the post-commit
+    path -- since window_controller.turn_page needs mode to pick the
+    correct physical key for the book's binding direction."""
+
+    def test_mode_passed_on_new_page_commit_path(self) -> None:
+        frames = [
+            _solid((1, 2, 3)),
+            _solid((1, 2, 3)),
+            _solid((1, 2, 3)),
+            _solid((4, 5, 6)),
+            _solid((4, 5, 6)),
+            _solid((4, 5, 6)),
+        ]
+        capturer = SequenceCapturer(frames)
+        window = SpyWindow()
+        pdf = SpyPdf()
+        orchestrator = _make_orchestrator(
+            capturer, window=window, pdf=pdf, max_stabilize_polls=1
+        )
+        config = _make_config(mode=PageMode.VERTICAL, stop_after=2, max_pages=999)
+
+        orchestrator.run(config)
+
+        assert len(window.turn_page_calls) >= 1
+        assert all(call[2] == PageMode.VERTICAL for call in window.turn_page_calls)
+
+    def test_mode_passed_on_same_page_discard_path(self) -> None:
+        frames = [_solid((9, 9, 9))] * 6
+        capturer = SequenceCapturer(frames)
+        window = SpyWindow()
+        pdf = SpyPdf()
+        orchestrator = _make_orchestrator(capturer, window=window, pdf=pdf)
+        config = _make_config(mode=PageMode.VERTICAL, stop_after=5, max_pages=999)
+
+        orchestrator.run(config)
+
+        assert len(window.turn_page_calls) >= 1
+        assert all(call[2] == PageMode.VERTICAL for call in window.turn_page_calls)
+
+    def test_mode_passed_on_resume_duplicate_skip_path(self) -> None:
+        frames = [
+            _solid((77, 77, 77)),
+            _solid((77, 77, 77)),
+            _solid((88, 88, 88)),
+            _solid((88, 88, 88)),
+        ]
+        capturer = SequenceCapturer(frames)
+        first_frame_sha = Orchestrator._sha_of(frames[0])
+        checkpoint = SpyCheckpoint(initial_pages_done=1, initial_sha=first_frame_sha)
+        pdf = SpyPdf(initial_page_count=1)
+        window = SpyWindow()
+        orchestrator = _make_orchestrator(
+            capturer, window=window, pdf=pdf, checkpoint=checkpoint
+        )
+        config = _make_config(mode=PageMode.VERTICAL, max_pages=999, stop_after=2)
+
+        orchestrator.run(config)
+
+        assert len(window.turn_page_calls) >= 1
+        assert all(call[2] == PageMode.VERTICAL for call in window.turn_page_calls)
+
+
+class TestOrchestratorModePropagationToPdf:
+    """config.mode must reach every add_page call, since PdfWriter needs it
+    to lay out vertical Japanese columns differently from horizontal text."""
+
+    def test_mode_passed_to_add_page(self) -> None:
+        frames = [
+            _solid((1, 2, 3)),
+            _solid((1, 2, 3)),
+            _solid((1, 2, 3)),
+            _solid((4, 5, 6)),
+            _solid((4, 5, 6)),
+            _solid((4, 5, 6)),
+        ]
+        capturer = SequenceCapturer(frames)
+        pdf = SpyPdf()
+        orchestrator = _make_orchestrator(capturer, pdf=pdf, max_stabilize_polls=1)
+        config = _make_config(mode=PageMode.VERTICAL, stop_after=2, max_pages=999)
+
+        orchestrator.run(config)
+
+        assert len(pdf.add_page_calls) == 2
+        assert all(call[4] == PageMode.VERTICAL for call in pdf.add_page_calls)
 
 
 class TestOrchestratorCaptureSettledTimeout:

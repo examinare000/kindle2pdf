@@ -5,8 +5,8 @@ import io
 import fitz
 from PIL import Image
 
-from kindle2pdf.models import OcrResult, OcrWord, Rect
-from kindle2pdf.pdf_writer import PdfWriter
+from kindle2pdf.models import OcrResult, OcrWord, PageMode, Rect
+from kindle2pdf.pdf_writer import PdfWriter, insert_spec_for
 
 
 def _make_image_bytes(
@@ -26,6 +26,105 @@ def _make_ocr_result(text: str = "検索可能", bbox: Rect | None = None) -> Oc
     return OcrResult(words=[OcrWord(text=text, bbox=bbox, confidence=0.99)])
 
 
+class TestInsertSpecFor:
+    """Tests for insert_spec_for: the pure function that decides point,
+    fontsize, and rotation for a single OCR word's invisible text insertion.
+    """
+
+    def test_horizontal_mode_uses_existing_layout(self) -> None:
+        """HORIZONTAL mode: unrotated, fontsize from bbox.height, origin
+        at (x, y+fontsize) to place the insertion baseline below the top."""
+        word = OcrWord(
+            text="検索可能", bbox=Rect(x=10, y=20, width=80, height=16), confidence=0.9
+        )
+
+        point, fontsize, rotate = insert_spec_for(
+            word, scale_x=1.0, scale_y=1.0, mode=PageMode.HORIZONTAL
+        )
+
+        assert fontsize == 16
+        assert point == (10, 20 + 16)
+        assert rotate == 0
+
+    def test_vertical_tall_narrow_column_uses_rotated_char_pitch(self) -> None:
+        """VERTICAL mode with a tall/narrow multi-char bbox (a genuine vertical
+        column): fontsize is derived from height/len(text) (character pitch),
+        not from bbox.width, and rotate=270 to flow the glyphs top-to-bottom."""
+        # height=100pt, 4 chars -> fontsize = round(100/4) = 25
+        word = OcrWord(
+            text="縦書き列", bbox=Rect(x=50, y=5, width=10, height=100), confidence=0.9
+        )
+
+        point, fontsize, rotate = insert_spec_for(
+            word, scale_x=1.0, scale_y=1.0, mode=PageMode.VERTICAL
+        )
+
+        assert fontsize == 25
+        assert point == (50, 5)
+        assert rotate == 270
+
+    def test_vertical_mode_horizontal_label_uses_existing_layout(self) -> None:
+        """VERTICAL mode but the word's bbox is wider than tall (a horizontal
+        label embedded in an otherwise-vertical page, e.g. a page number):
+        falls back to the HORIZONTAL layout since it is not a vertical column."""
+        word = OcrWord(
+            text="123", bbox=Rect(x=5, y=5, width=40, height=12), confidence=0.9
+        )
+
+        point, fontsize, rotate = insert_spec_for(
+            word, scale_x=1.0, scale_y=1.0, mode=PageMode.VERTICAL
+        )
+
+        assert fontsize == 12
+        assert point == (5, 5 + 12)
+        assert rotate == 0
+
+    def test_vertical_mode_single_char_uses_existing_layout(self) -> None:
+        """VERTICAL mode with a single-character word (even if tall/narrow):
+        a lone character has no pitch to distribute, so it uses the existing
+        (non-rotated) layout rather than the column path."""
+        word = OcrWord(
+            text="輩", bbox=Rect(x=5, y=5, width=10, height=20), confidence=0.9
+        )
+
+        point, fontsize, rotate = insert_spec_for(
+            word, scale_x=1.0, scale_y=1.0, mode=PageMode.VERTICAL
+        )
+
+        assert fontsize == 20
+        assert point == (5, 5 + 20)
+        assert rotate == 0
+
+    def test_vertical_column_applies_scale_factors(self) -> None:
+        """Scale factors (px->pt) are applied before the pitch/origin math."""
+        # bbox height=50px * scale_y=2.0 = 100pt; 4 chars -> fontsize=25
+        # x=10px * scale_x=3.0 = 30pt; point.x = 30 (no offset, same as horizontal path)
+        # y=5px * scale_y=2.0 = 10pt
+        word = OcrWord(
+            text="縦書き列", bbox=Rect(x=10, y=5, width=5, height=50), confidence=0.9
+        )
+
+        point, fontsize, rotate = insert_spec_for(
+            word, scale_x=3.0, scale_y=2.0, mode=PageMode.VERTICAL
+        )
+
+        assert fontsize == 25
+        assert point == (30, 10)
+        assert rotate == 270
+
+    def test_minimum_fontsize_clamp_applies_to_column_path(self) -> None:
+        """A degenerate tiny column still clamps fontsize to >= 1pt."""
+        word = OcrWord(
+            text="縦縦縦縦縦縦縦縦縦縦", bbox=Rect(x=0, y=0, width=1, height=1), confidence=0.9
+        )
+
+        _point, fontsize, _rotate = insert_spec_for(
+            word, scale_x=1.0, scale_y=1.0, mode=PageMode.VERTICAL
+        )
+
+        assert fontsize == 1
+
+
 class TestPdfWriterInvisibleCjkText:
     """Tests that invisible CJK text layer is extractable after save."""
 
@@ -42,6 +141,7 @@ class TestPdfWriterInvisibleCjkText:
             page_size_pt=(150.0, 225.0),
             ocr_result=ocr_result,
             ocr_image_px_size=(200, 300),
+            mode=PageMode.HORIZONTAL,
         )
         writer.finalize(title=None, author=None)
 
@@ -50,6 +150,54 @@ class TestPdfWriterInvisibleCjkText:
         doc.close()
 
         assert "検索可能" in text
+
+
+class TestPdfWriterVerticalColumnIntegration:
+    """Integration test: a real fitz document built from multiple vertical
+    OCR columns must be extractable in right-to-left reading order and
+    searchable by substring."""
+
+    def test_vertical_columns_extractable_and_searchable(self, tmp_path) -> None:
+        """Build a page from two tall/narrow columns (right column first in
+        the OCR word list, matching sort_reading_order's output order) and
+        verify get_text contains both, right column before left, and
+        search_for finds a substring within a column."""
+        output_path = tmp_path / "book.pdf"
+        writer = PdfWriter(output_path)
+
+        page_px = (200, 300)
+        page_pt = (150.0, 225.0)
+
+        # Right column (higher x) first, per VERTICAL reading order.
+        right_column = OcrWord(
+            text="右側の列です", bbox=Rect(x=150, y=10, width=20, height=200), confidence=1.0
+        )
+        left_column = OcrWord(
+            text="左側の列です", bbox=Rect(x=20, y=10, width=20, height=200), confidence=1.0
+        )
+        ocr_result = OcrResult(words=[right_column, left_column])
+
+        writer.add_page(
+            image_bytes=_make_image_bytes(page_px),
+            page_size_pt=page_pt,
+            ocr_result=ocr_result,
+            ocr_image_px_size=page_px,
+            mode=PageMode.VERTICAL,
+        )
+        writer.finalize(title=None, author=None)
+
+        doc = fitz.open(output_path)
+        page = doc[0]
+        text = page.get_text()
+
+        assert "右側の列です" in text
+        assert "左側の列です" in text
+        assert text.index("右側の列です") < text.index("左側の列です")
+
+        hits = page.search_for("側の列")
+        doc.close()
+
+        assert len(hits) >= 1
 
 
 class TestPdfWriterMetadata:
@@ -65,6 +213,7 @@ class TestPdfWriterMetadata:
             page_size_pt=(100.0, 100.0),
             ocr_result=_make_ocr_result(),
             ocr_image_px_size=(100, 100),
+            mode=PageMode.HORIZONTAL,
         )
         writer.finalize(title="テスト書籍", author="著者")
 
@@ -90,6 +239,7 @@ class TestPdfWriterPageCount:
                 page_size_pt=(100.0, 100.0),
                 ocr_result=_make_ocr_result(),
                 ocr_image_px_size=(100, 100),
+                mode=PageMode.HORIZONTAL,
             )
 
         assert writer.page_count() == 3
@@ -118,12 +268,14 @@ class TestPdfWriterPersistence:
             page_size_pt=(100.0, 100.0),
             ocr_result=_make_ocr_result(),
             ocr_image_px_size=(100, 100),
+            mode=PageMode.HORIZONTAL,
         )
         writer.add_page(
             image_bytes=_make_image_bytes(),
             page_size_pt=(100.0, 100.0),
             ocr_result=_make_ocr_result(),
             ocr_image_px_size=(100, 100),
+            mode=PageMode.HORIZONTAL,
         )
 
         # No finalize() call yet - verify durability by reopening independently.
@@ -146,6 +298,7 @@ class TestPdfWriterResumeMode:
                 page_size_pt=(100.0, 100.0),
                 ocr_result=_make_ocr_result(),
                 ocr_image_px_size=(100, 100),
+                mode=PageMode.HORIZONTAL,
             )
         writer.finalize(title=None, author=None)
 
@@ -158,6 +311,7 @@ class TestPdfWriterResumeMode:
                 page_size_pt=(100.0, 100.0),
                 ocr_result=_make_ocr_result(),
                 ocr_image_px_size=(100, 100),
+                mode=PageMode.HORIZONTAL,
             )
         resumed_writer.finalize(title=None, author=None)
 
@@ -175,6 +329,7 @@ class TestPdfWriterResumeMode:
             page_size_pt=(100.0, 100.0),
             ocr_result=_make_ocr_result(),
             ocr_image_px_size=(100, 100),
+            mode=PageMode.HORIZONTAL,
         )
 
         assert writer.page_count() == 1
@@ -197,6 +352,7 @@ class TestPdfWriterFontSizeClamping:
             page_size_pt=(1.0, 1.0),
             ocr_result=ocr_result,
             ocr_image_px_size=(1000, 1000),
+            mode=PageMode.HORIZONTAL,
         )
         writer.finalize(title=None, author=None)
 
@@ -223,6 +379,7 @@ class TestPdfWriterIncrementalPersistence:
                 page_size_pt=(100.0, 100.0),
                 ocr_result=_make_ocr_result(text=f"Page{i}"),
                 ocr_image_px_size=(100, 100),
+                mode=PageMode.HORIZONTAL,
             )
 
             # After each add, reopen independently to verify incremental persistence.
@@ -251,6 +408,7 @@ class TestPdfWriterZeroDimensionValidation:
                 page_size_pt=(100.0, 100.0),
                 ocr_result=_make_ocr_result(),
                 ocr_image_px_size=(0, 100),  # Zero width
+                mode=PageMode.HORIZONTAL,
             )
 
     def test_zero_height_raises_value_error(self, tmp_path) -> None:
@@ -264,6 +422,7 @@ class TestPdfWriterZeroDimensionValidation:
                 page_size_pt=(100.0, 100.0),
                 ocr_result=_make_ocr_result(),
                 ocr_image_px_size=(100, 0),  # Zero height
+                mode=PageMode.HORIZONTAL,
             )
 
     @staticmethod

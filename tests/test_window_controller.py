@@ -12,7 +12,7 @@ import subprocess
 
 import pytest
 
-from kindle2pdf.models import TurnDirection, TurnMethod
+from kindle2pdf.models import PageMode, TurnDirection, TurnMethod
 from kindle2pdf.window_controller import (
     WindowController,
     clean_window_title,
@@ -21,15 +21,29 @@ from kindle2pdf.window_controller import (
 
 
 class TestKeyCodeFor:
-    """Tests for key_code_for pure function."""
+    """Tests for key_code_for pure function.
 
-    def test_next_returns_right_arrow_code(self):
-        """NEXT maps to key code 124 (right arrow)."""
-        assert key_code_for(TurnDirection.NEXT) == 124
+    Physical key codes depend on both direction AND binding mode: in a
+    right-bound (vertical Japanese) book, "next page" moves the reading
+    position rightward, which is the LEFT arrow on screen -- the opposite
+    of a left-bound (horizontal) book. Verified against the real Kindle app.
+    """
 
-    def test_prev_returns_left_arrow_code(self):
-        """PREV maps to key code 123 (left arrow)."""
-        assert key_code_for(TurnDirection.PREV) == 123
+    def test_horizontal_next_returns_right_arrow_code(self):
+        """HORIZONTAL + NEXT maps to key code 124 (right arrow)."""
+        assert key_code_for(TurnDirection.NEXT, PageMode.HORIZONTAL) == 124
+
+    def test_horizontal_prev_returns_left_arrow_code(self):
+        """HORIZONTAL + PREV maps to key code 123 (left arrow)."""
+        assert key_code_for(TurnDirection.PREV, PageMode.HORIZONTAL) == 123
+
+    def test_vertical_next_returns_left_arrow_code(self):
+        """VERTICAL (right-bound) + NEXT maps to key code 123 (left arrow)."""
+        assert key_code_for(TurnDirection.NEXT, PageMode.VERTICAL) == 123
+
+    def test_vertical_prev_returns_right_arrow_code(self):
+        """VERTICAL (right-bound) + PREV maps to key code 124 (right arrow)."""
+        assert key_code_for(TurnDirection.PREV, PageMode.VERTICAL) == 124
 
 
 class TestCleanWindowTitle:
@@ -260,8 +274,8 @@ class TestWindowControllerGetWindowTitle:
 class TestWindowControllerTurnPageKey:
     """Tests for WindowController.turn_page with TurnMethod.KEY."""
 
-    def test_next_sends_right_arrow_key_code(self, monkeypatch):
-        """KEY + NEXT sends key code 124 via System Events."""
+    def test_horizontal_next_sends_right_arrow_key_code(self, monkeypatch):
+        """KEY + HORIZONTAL + NEXT sends key code 124 via System Events."""
         calls = []
 
         def _recording_run(command, check=False):
@@ -273,7 +287,7 @@ class TestWindowControllerTurnPageKey:
         )
         controller = WindowController()
 
-        controller.turn_page(TurnMethod.KEY, TurnDirection.NEXT, None)
+        controller.turn_page(TurnMethod.KEY, TurnDirection.NEXT, PageMode.HORIZONTAL, None)
 
         assert len(calls) == 1
         command, check = calls[0]
@@ -284,8 +298,8 @@ class TestWindowControllerTurnPageKey:
             'tell application "System Events" to key code 124',
         ]
 
-    def test_prev_sends_left_arrow_key_code(self, monkeypatch):
-        """KEY + PREV sends key code 123 via System Events."""
+    def test_horizontal_prev_sends_left_arrow_key_code(self, monkeypatch):
+        """KEY + HORIZONTAL + PREV sends key code 123 via System Events."""
         calls = []
 
         def _recording_run(command, check=False):
@@ -297,12 +311,55 @@ class TestWindowControllerTurnPageKey:
         )
         controller = WindowController()
 
-        controller.turn_page(TurnMethod.KEY, TurnDirection.PREV, None)
+        controller.turn_page(TurnMethod.KEY, TurnDirection.PREV, PageMode.HORIZONTAL, None)
 
         assert calls[0] == [
             "osascript",
             "-e",
             'tell application "System Events" to key code 123',
+        ]
+
+    def test_vertical_next_sends_left_arrow_key_code(self, monkeypatch):
+        """KEY + VERTICAL (right-bound) + NEXT sends key code 123, the
+        opposite physical key from HORIZONTAL NEXT (verified on real Kindle)."""
+        calls = []
+
+        def _recording_run(command, check=False):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0)
+
+        monkeypatch.setattr(
+            "kindle2pdf.window_controller.subprocess.run", _recording_run
+        )
+        controller = WindowController()
+
+        controller.turn_page(TurnMethod.KEY, TurnDirection.NEXT, PageMode.VERTICAL, None)
+
+        assert calls[0] == [
+            "osascript",
+            "-e",
+            'tell application "System Events" to key code 123',
+        ]
+
+    def test_vertical_prev_sends_right_arrow_key_code(self, monkeypatch):
+        """KEY + VERTICAL (right-bound) + PREV sends key code 124."""
+        calls = []
+
+        def _recording_run(command, check=False):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0)
+
+        monkeypatch.setattr(
+            "kindle2pdf.window_controller.subprocess.run", _recording_run
+        )
+        controller = WindowController()
+
+        controller.turn_page(TurnMethod.KEY, TurnDirection.PREV, PageMode.VERTICAL, None)
+
+        assert calls[0] == [
+            "osascript",
+            "-e",
+            'tell application "System Events" to key code 124',
         ]
 
 
@@ -322,7 +379,31 @@ class TestWindowControllerTurnPageClick:
         )
         controller = WindowController()
 
-        controller.turn_page(TurnMethod.CLICK, TurnDirection.NEXT, (400, 600))
+        controller.turn_page(
+            TurnMethod.CLICK, TurnDirection.NEXT, PageMode.HORIZONTAL, (400, 600)
+        )
+
+        assert len(calls) == 1
+        command, check = calls[0]
+        assert check is True
+        assert command == ["cliclick", "c:400,600"]
+
+    def test_click_vertical_mode_still_invokes_cliclick_with_point(self, monkeypatch):
+        """CLICK is mode-independent: VERTICAL still just clicks click_point."""
+        calls = []
+
+        def _recording_run(command, check=False):
+            calls.append((command, check))
+            return subprocess.CompletedProcess(command, 0)
+
+        monkeypatch.setattr(
+            "kindle2pdf.window_controller.subprocess.run", _recording_run
+        )
+        controller = WindowController()
+
+        controller.turn_page(
+            TurnMethod.CLICK, TurnDirection.NEXT, PageMode.VERTICAL, (400, 600)
+        )
 
         assert len(calls) == 1
         command, check = calls[0]
@@ -343,6 +424,8 @@ class TestWindowControllerTurnPageClick:
         controller = WindowController()
 
         with pytest.raises(ValueError):
-            controller.turn_page(TurnMethod.CLICK, TurnDirection.NEXT, None)
+            controller.turn_page(
+                TurnMethod.CLICK, TurnDirection.NEXT, PageMode.HORIZONTAL, None
+            )
 
         assert calls == []
