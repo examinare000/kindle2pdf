@@ -233,6 +233,13 @@ def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
     help="最適化時のJPEG品質（1-100）。",
 )
 @click.option(
+    "--focus-timeout",
+    type=click.FloatRange(min=0, min_open=True),
+    default=60.0,
+    show_default=True,
+    help="Kindleウィンドウがフォアグラウンドに復帰するまで待つ最大秒数。超過すると中断する。",
+)
+@click.option(
     "--config",
     type=click.Path(dir_okay=False, path_type=Path),
     default=str(_DEFAULT_CONFIG_PATH),
@@ -255,6 +262,7 @@ def run(
     max_width: int | None,
     grayscale: bool,
     jpeg_quality: int,
+    focus_timeout: float,
     config: Path,
 ) -> None:
     """キャリブレーション済みのKindleウィンドウをキャプチャしてPDFを生成する。"""
@@ -304,6 +312,7 @@ def run(
         diff_threshold=diff_threshold,
         ocr=ocr,
         optimize=optimize_config,
+        focus_timeout_seconds=focus_timeout,
     )
 
     output_dir_path = Path(output_dir)
