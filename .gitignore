@@ -1,6 +1,12 @@
 # macOS
 .DS_Store
 
+# Python / uv
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
 # agentDevTemplate の指示書実体群（symlink 参照・正本はテンプレ側）は git 追跡しない。
 # clone 直後は scripts/setup-agent-rules.sh / create_new_project.sh で復元する。
 /agent-rules
