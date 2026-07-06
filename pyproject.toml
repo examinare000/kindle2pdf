@@ -12,6 +12,7 @@ dependencies = [
     "ocrmac>=1.0.1",
     "pillow>=12.3.0",
     "pymupdf>=1.28.0",
+    "pyobjc-framework-quartz>=12.2.1",
 ]
 
 [project.scripts]

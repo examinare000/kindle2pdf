@@ -41,6 +41,7 @@ dependencies = [
     { name = "ocrmac" },
     { name = "pillow" },
     { name = "pymupdf" },
+    { name = "pyobjc-framework-quartz" },
 ]
 
 [package.dev-dependencies]
@@ -54,6 +55,7 @@ requires-dist = [
     { name = "ocrmac", specifier = ">=1.0.1" },
     { name = "pillow", specifier = ">=12.3.0" },
     { name = "pymupdf", specifier = ">=1.28.0" },
+    { name = "pyobjc-framework-quartz", specifier = ">=12.2.1" },
 ]
 
 [package.metadata.requires-dev]
