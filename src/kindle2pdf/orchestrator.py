@@ -47,8 +47,8 @@ class Orchestrator:
             ocr: Provides `recognize(image, mode) -> OcrResult`.
             optimizer: Provides `to_bytes(image, optimize_config) -> (bytes, str)`.
             pdf: Provides `add_page(image_bytes, page_size_pt, ocr_result,
-                ocr_image_px_size)`, `page_count()`, `finalize(title, author)`.
-            window: Provides `turn_page(method, direction, click_point)`.
+                ocr_image_px_size, mode)`, `page_count()`, `finalize(title, author)`.
+            window: Provides `turn_page(method, direction, mode, click_point)`.
             checkpoint: Provides `record(page_number, output_pdf,
                 last_page_sha)`, `pages_done()`, `last_page_sha()`.
             region: Screen region (pt) to capture on every poll.
@@ -107,7 +107,10 @@ class Orchestrator:
                 # still on screen. Discard and turn to proceed.
                 prev_sha = None  # One-time check: don't repeat on next iteration
                 self._window.turn_page(
-                    config.turn_method, config.turn_direction, config.click_point
+                    config.turn_method,
+                    config.turn_direction,
+                    config.mode,
+                    config.click_point,
                 )
                 continue
 
@@ -121,7 +124,10 @@ class Orchestrator:
                 if same_streak >= config.stop_after:
                     break
                 self._window.turn_page(
-                    config.turn_method, config.turn_direction, config.click_point
+                    config.turn_method,
+                    config.turn_direction,
+                    config.mode,
+                    config.click_point,
                 )
                 continue
 
@@ -130,7 +136,11 @@ class Orchestrator:
             ocr_result = self._ocr.recognize(settled, config.mode)
             image_bytes, _fmt = self._optimizer.to_bytes(settled, config.optimize)
             self._pdf.add_page(
-                image_bytes, page_size_pt, ocr_result, ocr_image_px_size=settled.size
+                image_bytes,
+                page_size_pt,
+                ocr_result,
+                ocr_image_px_size=settled.size,
+                mode=config.mode,
             )
             local_pages += 1
 
@@ -139,7 +149,10 @@ class Orchestrator:
 
             prev_settled = settled
             self._window.turn_page(
-                config.turn_method, config.turn_direction, config.click_point
+                config.turn_method,
+                config.turn_direction,
+                config.mode,
+                config.click_point,
             )
 
         if self._pdf.page_count() == 0:

@@ -87,22 +87,45 @@ def sort_reading_order(words: list[OcrWord], mode: PageMode) -> list[OcrWord]:
     return result
 
 
-def _recognize_raw(image: Image.Image, languages: list[str]) -> list[tuple[str, float, tuple]]:
-    """Run ocrmac's Vision-backed OCR and return its raw results.
+def _recognize_raw(
+    image: Image.Image, languages: list[str], mode: PageMode
+) -> list[tuple[str, float, tuple]]:
+    """Run ocrmac's OCR backend, chosen by page mode, and return its raw results.
 
     Isolated as a module-level function (rather than inlined in
     AppleVisionEngine.recognize) so tests can monkeypatch it and avoid
     invoking real OCR / importing ocrmac at module import time.
 
+    Apple's Vision framework (the default backend, used for HORIZONTAL)
+    cannot recognize vertical Japanese prose and returns zero words
+    (observed empirically against real Kindle vertical pages). LiveText,
+    selected via framework="livetext" with unit="line", correctly
+    recognizes each vertical column as one line, so VERTICAL mode is
+    dispatched there instead. On macOS versions without LiveText support
+    (pre-Sonoma), ocrmac raises ImportError for this path; that error is
+    allowed to propagate rather than silently falling back to vision,
+    since a silent fallback would produce an empty PDF for vertical books
+    without any indication of why.
+
     Args:
         image: PIL Image to recognize.
         languages: Vision language preference codes, e.g. ["ja-JP", "en-US"].
+        mode: Page orientation mode (VERTICAL or HORIZONTAL), selecting the
+            OCR backend/framework.
 
     Returns:
         List of (text, confidence, bbox) tuples, bbox normalized 0..1 with
         bottom-left origin.
     """
     from ocrmac import ocrmac
+
+    if mode == PageMode.VERTICAL:
+        return ocrmac.OCR(
+            image,
+            framework="livetext",
+            language_preference=languages,
+            unit="line",
+        ).recognize()
 
     return ocrmac.OCR(image, language_preference=languages).recognize()
 
@@ -130,7 +153,7 @@ class AppleVisionEngine(OcrEngine):
             OcrResult containing recognized words with px bboxes, sorted
             into natural reading order for the given mode.
         """
-        raw_results = _recognize_raw(image, self.languages)
+        raw_results = _recognize_raw(image, self.languages, mode)
         img_width, img_height = image.size
 
         words = [
