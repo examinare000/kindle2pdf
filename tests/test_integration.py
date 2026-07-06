@@ -29,7 +29,12 @@ from kindle2pdf.pdf_writer import PdfWriter
 class FakeKindle:
     """Models a Kindle window: capture() returns the current page image; the
     page only advances when turn_page() is called (clamped to the last page,
-    so the final page keeps showing -> natural terminal detection)."""
+    so the final page keeps showing -> natural terminal detection).
+
+    Also stands in for the window-control side of the focus-guard contract:
+    always reports itself as frontmost, since this test exercises the
+    steady-state pipeline, not focus-loss recovery (covered in
+    tests/test_orchestrator.py)."""
 
     def __init__(self, pages: list[Image.Image]) -> None:
         self._pages = pages
@@ -40,6 +45,18 @@ class FakeKindle:
 
     def turn_page(self, method, direction, mode, click_point) -> None:
         self._index += 1
+
+    def is_frontmost(self) -> bool:
+        return True
+
+    def ensure_frontmost(self) -> bool:
+        return True
+
+    def activate(self) -> None:
+        pass
+
+    def park_cursor(self, region: ScreenRegion) -> None:
+        pass
 
 
 def test_end_to_end_produces_searchable_pdf_and_clears_checkpoint(tmp_path):
