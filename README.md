@@ -34,7 +34,7 @@ OCR して**検索可能 PDF（原本画像 + 不可視テキスト層）**と�
 | Python | 3.12 以上 |
 | パッケージ管理 | [uv](https://docs.astral.sh/uv/) |
 | 外部ツール | `cliclick`（クリック送り `--turn click` を使う場合のみ。`brew install cliclick`） |
-| 権限（TCC） | 実行元ターミナルに **画面収録**（screencapture）と **アクセシビリティ**（キー送出/クリック）を許可 |
+| 権限（TCC） | 実行元ターミナルに **画面収録**（Quartz ネイティブキャプチャ用）と **アクセシビリティ**（キー送出/クリック）を許可 |
 
 ## 使い方
 
@@ -73,20 +73,21 @@ uv run kindle2pdf run --mode vertical --title "書名"
 
 ## 仕組み
 
-キャプチャ → 安定待ち → 差分判定（重複破棄/終端検出）→ OCR → 画像最適化 →
-PDF 追記（増分保存）→ チェックポイント記録 → ページ送り、を 1 ページずつ回す
-ストリーミング型パイプライン。中間画像を溜めず、クラッシュしても追記済みページを
-失わない。設計の全体像は [`docs/design/architecture.md`](docs/design/architecture.md)、
-決定の経緯は [`docs/adr/`](docs/adr/) を参照。
+キャプチャ（Quartz ネイティブ、～21ms/回）→ 安定待ち → 差分判定（重複破棄/終端検出）→ 
+ページ送り（先行発行、以下と並列実行）/ OCR → 画像最適化 → PDF 追記（増分保存）→ 
+チェックポイント記録、を 1 ページずつ回す ストリーミング型パイプライン。
+ページめくりアニメーション中に OCR/encode が並列実行される（先行ページ送り）。
+中間画像を溜めず、クラッシュしても追記済みページを失わない。設計の全体像は 
+[`docs/design/architecture.md`](docs/design/architecture.md)、決定の経緯は [`docs/adr/`](docs/adr/) を参照。
 
 ## 開発
 
 ```bash
-uv run pytest   # テスト（212 件）
+uv run pytest   # テスト（255 件）
 ```
 
 - ドキュメント索引: [`docs/README.md`](docs/README.md)（PRD / 設計 / ADR / データ契約 / 運用）
-- 実装は `src/kindle2pdf/`。OS 境界（screencapture / osascript / cliclick / ocrmac）を
+- 実装は `src/kindle2pdf/`。OS 境界（Quartz / osascript / cliclick / ocrmac）を
   分離し、ロジックは依存注入で単体テスト可能にしている
 
 ### エージェント指示書（開発環境メモ）

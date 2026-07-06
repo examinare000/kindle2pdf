@@ -700,3 +700,24 @@ class TestRunCommandErrorHandling:
         assert result.exit_code != 0
         assert "Traceback" not in result.output
         mocks["pdf"].return_value.close.assert_called_once()
+
+    def test_value_error_becomes_clean_click_error(self, tmp_path):
+        """ValueError from orchestrator (e.g., calibration failure) must become a clean CLI error.
+
+        screen_capturer.resolve_display raises ValueError when a calibrated region
+        is not fully contained by any known display (monitor configuration changed
+        since calibration).
+        """
+        result, mocks = self._invoke_with_run_side_effect(
+            tmp_path,
+            ValueError(
+                "Region ScreenRegion(x=0, y=0, width=100, height=200) is not fully "
+                "contained by any known display. Displays may have been reconfigured "
+                "since calibration; run `kindle2pdf calibrate` again."
+            ),
+        )
+        assert result.exit_code != 0
+        assert "Traceback" not in result.output
+        assert "ValueError" not in result.output
+        assert "calibrate" in result.output
+        mocks["pdf"].return_value.close.assert_called_once()

@@ -73,17 +73,31 @@
 - **テスト観点**: 保存後に不可視テキストが `get_text` で抽出できる、メタ Title 設定、複数ページ追記、`page_count` が実ページ数を返す、極端な px→pt 縮小でフォント/bbox が 0 にならない、縦書き列が rotate=270・正しい fontsize で配置・抽出・検索可能（実 PDF ビューアでの確認含む）。
 
 ## checkpoint
-- **責務**: 追記済みページ数・出力先・最終ページ画像ハッシュを記録し再開位置を返す。
-- **契約**: `pages_done() -> int` / `output_pdf() -> str|None` / `last_page_sha() -> str|None` / `record(page_number, output_pdf, last_page_sha)` / `clear()`。
-- **設計**: アトミック書き込み（一時ファイル + `os.replace`）。
-- **テスト観点**: 新規 0、record 後に別インスタンスで再開値、clear で消去、アトミック書き込み。
+- **責務**: 追記済みページ数・出力先・最終ページ画像ハッシュ・進行中ページ SHA を記録し再開位置を返す。
+- **契約**: `pages_done() -> int` / `output_pdf() -> str|None` / `last_page_sha() -> str|None` / `in_flight_sha() -> str|None` / `record(page_number, output_pdf, last_page_sha)` / `mark_in_flight(sha)` / `clear()`。
+- **設計**:
+  - アトミック書き込み（一時ファイル + `os.replace`）。
+  - `mark_in_flight(sha)` は SHA を記録し直後に persist（turn_page 前に呼ぶことで、turn 後クラッシュを検出可能に）。
+  - `record(...)` は in_flight を消去する（コミット完了を記録）。
+  - 旧形式 JSON（in_flight_sha キー未存在）は後方互換で None として読む（`.get("in_flight_sha")`）。
+- **テスト観点**: 新規 0、record 後に別インスタンスで再開値、mark_in_flight/in_flight_sha、clear で全消去、アトミック書き込み、旧形式 JSON ロード時 in_flight=None。
 
 ## screen_capturer（外部境界）
-- **責務**: 保存済み `ScreenRegion`（pt・グローバル＝サブディスプレイ対応）をキャプチャし PIL 画像（px）を返す。
-- **契約**: `capture(region: ScreenRegion) -> Image`。純粋関数 `build_screencapture_command(region, path) -> list[str]`。
-- **設計**: コマンド組み立てを純粋関数に分離しテスト。実行と一時ファイル管理は薄く。**戻り値画像の実寸(px)は入力 region(pt) と一致しない場合がある**（Retina では px = pt × backing_scale）。この px 実寸が後続の OCR・px→pt 変換の基準となる。
-- **エラー処理**: `screencapture` 非ゼロ終了は例外。権限未許可は上位で判別し警告。
-- **テスト観点**: コマンドに領域(pt)・出力パスを含む、subprocess モックで画像返却。実キャプチャ（Retina での px≠pt 確認含む）は手動 E2E。
+- **責務**: 保存済み `ScreenRegion`（pt・グローバル＝サブディスプレイ対応）を Quartz ネイティブでキャプチャし PIL 画像（px）を返す。一時ファイル不要。
+- **契約**: `capture(region: ScreenRegion) -> Image`。初回呼び出し時に権限キャッシュ確認。
+- **設計**:
+  - **純粋関数 2 つ** 契約と副作用なし：
+    - `resolve_display(region, displays) -> (display_id, local_rect)`：グローバル座標 region を対象ディスプレイとローカル矩形に変換。region が displays に含まれなければ ValueError（キャリブレーション再実行案内）。
+    - `bgra_bytes_to_rgb_image(raw, width, height, bytes_per_row) -> Image`：BGRA（32bpp little-endian）ピクセル列を PIL RGB に変換。行パディング対応。
+  - **glue 関数 3 つ** テスト時の monkeypatch 対象：
+    - `list_displays() -> [(display_id, (x, y, w, h))]`：`CGGetActiveDisplayList` + `CGDisplayBounds` のラッパー。
+    - `capture_display_rect(display_id, local_rect) -> (raw_bytes, width, height, bytes_per_row)`：`CGDisplayCreateImageForRect` のラッパー。CGImage=None または bitmap 形式が想定外（32bpp little-endian alpha-first ではない）なら RuntimeError。
+    - `check_screen_capture_access() -> bool`：`CGPreflightScreenCaptureAccess` で権限状態を返す。
+  - **ScreenCapturer クラス** `capture` メソッド：
+    - 初回呼び出し時に権限をキャッシュ確認。未許可なら Screen Recording 権限案内付き RuntimeError で停止。
+    - **戻り値画像の実寸(px)は入力 region(pt) と一致しない場合がある**（Retina では px = pt × backing_scale）。この px 実寸が後続の OCR・px→pt 変換の基準となる。
+- **エラー処理**: resolve_display が region を含むディスプレイを見つけられない → ValueError。capture_display_rect で CGImage=None または bitmap 形式エラー → RuntimeError。権限未許可 → RuntimeError（prefile で明示化）。
+- **テスト観点**: resolve_display の座標変換と境界外検出、bgra_bytes_to_rgb_image の BGRA→RGB 変換と行パディング、list_displays の Fake、capture_display_rect の bitmap 形式検証と CGImage=None エラー。実キャプチャ（権限・Retina での px≠pt・マルチディスプレイ）は手動 E2E。
 
 ## window_controller（外部境界）
 - **責務**: Kindle の前面化、ウィンドウタイトル取得、ページ送り（キー送出/クリック、綴じ方向対応）。
@@ -103,14 +117,22 @@
 - **テスト観点**: 正常保存、幅/高さ 0 以下で `InvalidRegionError`。
 
 ## orchestrator
-- **責務**: 依存注入された各モジュールでパイプライン（`pipeline-and-states.md`）を回す。終端・重複・中断復帰・安全弁を適用。
+- **責務**: 依存注入された各モジュールでパイプライン（`pipeline-and-states.md`）を回す。終端・重複・中断復帰・安全弁を適用。先行ページ送り（turn_page を OCR/PDF 追記より先に発行）を実装。
 - **契約**: コンストラクタで `capturer / detector / ocr / optimizer / pdf / window / checkpoint / region` を受け取り、`run(config: RunConfig)` を実行。`stop_after`・`diff_threshold` は `RunConfig` から取得。
+- **起動時チェック**: in_flight_sha が非 None なら UserWarning（turn 後クラッシュの可能性・1 ページ欠落の恐れ・Kindle を 1 ページ戻して再実行すべし）を発行して続行。
 - **再開時の整合性検証**: 起動時に `checkpoint.pages_done()` と `pdf.page_count()`（既存 PDF）を突き合わせ、不一致なら警告し安全側に調停（小さい方を採用）。再開直後のキャプチャが `last_page_sha` と一致した場合は「送り未完」とみなし**再追記せずページ送りして続行**する（最終ページの二重追記防止。警告は出さない）。表示位置の大ズレは自動判定しない（運用手順で担保。`pipeline-and-states.md` §5）。
+- **コミット分岐の順序** 新規ページ時：
+  1. SHA 計算
+  2. `checkpoint.mark_in_flight(sha)` — 進行中マーク（turn 後クラッシュ検出用）
+  3. `window.turn_page()` — **OCR/PDF より先に発行**、ページめくりアニメを並列実行
+  4. `ocr.recognize()`・`optimizer.to_bytes()`・`pdf.add_page()` — ページめくり中に実行
+  5. `checkpoint.record()` — in_flight マーク消去（コミット完了）
+  この順序により、メモリバウンドな OCR/encode 処理がページめくり時間と重複し、全体スループット向上。
 - **安全弁の累積判定**: ループ条件は `pages_done_at_start + local_pages < max_pages`（再開を跨いでも上限が有効）。
 - **0 ページ防止**: 1 ページも追記せず終端した場合は空 PDF を生成せずエラー終了する。
 - **完了時のクリア**: `finalize` 成功後に `checkpoint.clear()` を呼び、同一出力先・同一書名の次回実行が前回の再開状態を引き継がないようにする。
-- **依存が満たすメソッド契約**: `capturer.capture(region)` / `detector.is_same_page(a,b)`・`is_stable(frames)` / `ocr.recognize(img,mode)` / `optimizer.to_bytes(img,cfg)` / `pdf.add_page(bytes,page_pt,result,ocr_px)`・`page_count()`・`finalize(title,author)` / `window.turn_page(method,direction,point)` / `checkpoint.record(n,path,sha)`・`pages_done()`・`last_page_sha()`。
-- **テスト観点**: N ユニークページ後に stop_after 連続一致で終端し finalize、終端が来なくても max_pages で停止、重複ページ非追記、0 ページでエラー、再開時に page_count と pages_done 不一致を検出、累積 max_pages が再開を跨いで有効。
+- **依存が満たすメソッド契約**: `capturer.capture(region)` / `detector.is_same_page(a,b)`・`is_stable(frames)` / `ocr.recognize(img,mode)` / `optimizer.to_bytes(img,cfg)` / `pdf.add_page(bytes,page_pt,result,ocr_px)`・`page_count()`・`finalize(title,author)` / `window.turn_page(method,direction,mode,click_point)` / `checkpoint.record(n,path,sha)`・`mark_in_flight(sha)`・`pages_done()`・`last_page_sha()`・`in_flight_sha()`。
+- **テスト観点**: N ユニークページ後に stop_after 連続一致で終端し finalize、終端が来なくても max_pages で停止、重複ページ非追記、0 ページでエラー、再開時に page_count と pages_done 不一致を検出、累積 max_pages が再開を跨いで有効、mark_in_flight/in_flight_sha/record による turn 後クラッシュ検出とリカバリ（prev_sha スキップ分岐）。
 
 ## cli
 - **責務**: `calibrate`（領域保存）・`run`（設定組み立て → 具象を結線して Orchestrator 起動）。出力 PDF（`<output_dir>/<title>.pdf`）とチェックポイント（`<output_dir>/.<title>.checkpoint.json`、書名スコープ）のパス決定も担う。

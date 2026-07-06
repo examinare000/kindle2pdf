@@ -89,5 +89,10 @@ def test_end_to_end_produces_searchable_pdf_and_clears_checkpoint(tmp_path):
         doc.close()
 
     # The completed book cleared its checkpoint (fresh Checkpoint reads zero).
-    assert Checkpoint(checkpoint_path).pages_done() == 0
+    # This also covers Track B's page-turn lookahead (mark_in_flight() before
+    # turn_page(), record() after add_page()): a normal run must not leave
+    # the in_flight marker dangling once every page is safely committed.
+    final_checkpoint = Checkpoint(checkpoint_path)
+    assert final_checkpoint.pages_done() == 0
+    assert final_checkpoint.in_flight_sha() is None
     assert not checkpoint_path.exists()
