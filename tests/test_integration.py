@@ -38,7 +38,7 @@ class FakeKindle:
     def capture(self, region: ScreenRegion) -> Image.Image:
         return self._pages[min(self._index, len(self._pages) - 1)]
 
-    def turn_page(self, method, direction, click_point) -> None:
+    def turn_page(self, method, direction, mode, click_point) -> None:
         self._index += 1
 
 

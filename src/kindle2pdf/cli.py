@@ -162,7 +162,7 @@ def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
     "--mode",
     type=click.Choice([m.value for m in PageMode]),
     required=True,
-    help="ページ方向（縦書き/横書き）。",
+    help="書籍の綴じ方向（vertical=右綴じ縦書き・次ページ=左矢印 / horizontal=左綴じ横書き・次ページ=右矢印）。OCR エンジン（vertical=LiveText（macOS Sonoma以降）/ horizontal=Vision）と物理キー送り方向も自動決定する。",
 )
 @click.option(
     "--turn",
@@ -177,7 +177,7 @@ def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
     type=click.Choice([d.value for d in TurnDirection]),
     default=TurnDirection.NEXT.value,
     show_default=True,
-    help="ページめくり方向。",
+    help="ページめくり論理方向（next=読み進める / prev=読み戻す）。物理矢印キーは --mode が自動決定する。",
 )
 @click.option(
     "--click-point",

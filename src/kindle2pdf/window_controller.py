@@ -11,24 +11,39 @@ untested-in-isolation glue around subprocess.run.
 import subprocess
 from collections.abc import Sequence
 
-from kindle2pdf.models import TurnDirection, TurnMethod
+from kindle2pdf.models import PageMode, TurnDirection, TurnMethod
 
+# Physical key codes depend on binding direction, not just logical direction:
+# in a right-bound (vertical Japanese) book, advancing to the next page moves
+# the reading position rightward, which the Kindle app maps to the LEFT
+# arrow key -- the opposite of a left-bound (horizontal) book. Verified
+# against the real Kindle app (see feature spec PoC).
 _KEY_CODES = {
-    TurnDirection.NEXT: 124,  # right arrow
-    TurnDirection.PREV: 123,  # left arrow
+    PageMode.HORIZONTAL: {
+        TurnDirection.NEXT: 124,  # right arrow
+        TurnDirection.PREV: 123,  # left arrow
+    },
+    PageMode.VERTICAL: {
+        TurnDirection.NEXT: 123,  # left arrow (right-bound: next = leftward)
+        TurnDirection.PREV: 124,  # right arrow
+    },
 }
 
 
-def key_code_for(direction: TurnDirection) -> int:
+def key_code_for(direction: TurnDirection, mode: PageMode) -> int:
     """Map a page turn direction to its macOS virtual key code.
+
+    The mapping is mode-dependent: which physical arrow key advances the
+    page depends on the book's binding direction (see module docstring).
 
     Args:
         direction: NEXT or PREV.
+        mode: HORIZONTAL (left-bound) or VERTICAL (right-bound).
 
     Returns:
-        124 (right arrow) for NEXT, 123 (left arrow) for PREV.
+        The macOS virtual key code for the given direction and mode.
     """
-    return _KEY_CODES[direction]
+    return _KEY_CODES[mode][direction]
 
 
 def clean_window_title(raw: str | None) -> str:
@@ -147,6 +162,7 @@ class WindowController:
         self,
         method: TurnMethod,
         direction: TurnDirection,
+        mode: PageMode,
         click_point: tuple[int, int] | None,
     ) -> None:
         """Turn a page in the Kindle window via key press or click.
@@ -155,6 +171,10 @@ class WindowController:
             method: KEY (send an arrow key code via System Events) or
                 CLICK (click a screen point via cliclick).
             direction: NEXT or PREV. Only used for KEY.
+            mode: Page binding mode (HORIZONTAL or VERTICAL). Only used for
+                KEY, since the physical key for a given direction flips
+                depending on binding direction; CLICK always clicks the same
+                configured screen point regardless of mode.
             click_point: Screen point (pt, global coordinates) to click.
                 Required (non-None) when method is CLICK.
 
@@ -167,7 +187,8 @@ class WindowController:
                 [
                     "osascript",
                     "-e",
-                    f'tell application "System Events" to key code {key_code_for(direction)}',
+                    "tell application \"System Events\" to key code "
+                    f"{key_code_for(direction, mode)}",
                 ],
                 check=True,
             )

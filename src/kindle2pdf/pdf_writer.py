@@ -10,7 +10,7 @@ from pathlib import Path
 
 import fitz
 
-from kindle2pdf.models import OcrResult
+from kindle2pdf.models import OcrResult, OcrWord, PageMode
 
 # Builtin CJK font name for fitz.Page.insert_text/insert_textbox. PyMuPDF ships
 # this font internally, so no external font file is required, and it is what
@@ -25,6 +25,58 @@ _INVISIBLE_RENDER_MODE = 3
 # Minimum clamp (pt) for font size and glyph placement so that extreme
 # px->pt downscaling never produces a zero-sized (and thus invalid) insertion.
 _MIN_PT = 1
+
+
+def insert_spec_for(
+    word: OcrWord, scale_x: float, scale_y: float, mode: PageMode
+) -> tuple[tuple[float, float], int, int]:
+    """Decide the insertion point, font size, and rotation for one OCR word.
+
+    A vertical Japanese column (tall/narrow bbox, multiple characters, in
+    VERTICAL mode) needs a different layout than a horizontal line of text:
+    the glyphs must flow top-to-bottom, and the font size must match the
+    column's actual character pitch (height / char count) rather than the
+    column's width. Sizing from bbox width would make glyph advances exceed
+    the real character pitch, pushing later characters past the page edge
+    and truncating the tail of the column -- confirmed via PoC, where the
+    pitch-based approach was the only one that produced fully extractable,
+    searchable text for vertical columns.
+
+    Under rotate=270, glyphs extend from the baseline in the +x direction,
+    so the origin is placed at bbox.x without additional offset (same as
+    the horizontal path), allowing glyphs to flow within the column's bounds.
+
+    A horizontal label embedded in an otherwise-vertical page (e.g. a page
+    number) or a single-character word has no meaningful "pitch" to derive,
+    so both fall back to the ordinary horizontal layout.
+
+    Args:
+        word: OCR word with a px, top-left-origin bbox.
+        scale_x: px -> pt horizontal scale factor.
+        scale_y: px -> pt vertical scale factor.
+        mode: Page orientation mode (VERTICAL or HORIZONTAL).
+
+    Returns:
+        ((x_pt, y_pt), fontsize_pt, rotate) where rotate is a
+        fitz.Page.insert_text rotate value (0 or 270).
+    """
+    bbox = word.bbox
+    is_vertical_column = (
+        mode == PageMode.VERTICAL and bbox.height > bbox.width and len(word.text) > 1
+    )
+
+    if is_vertical_column:
+        height_pt = bbox.height * scale_y
+        fontsize = max(_MIN_PT, round(height_pt / len(word.text)))
+        point = (round(bbox.x * scale_x), round(bbox.y * scale_y))
+        return point, fontsize, 270
+
+    fontsize = max(_MIN_PT, round(bbox.height * scale_y))
+    # insert_text's origin is the baseline-left of the first glyph, while
+    # bbox.y is the top of the word's box, so the baseline is offset down
+    # by the (clamped) font size.
+    point = (round(bbox.x * scale_x), round(bbox.y * scale_y) + fontsize)
+    return point, fontsize, 0
 
 
 class PdfWriter:
@@ -55,6 +107,7 @@ class PdfWriter:
         page_size_pt: tuple[float, float],
         ocr_result: OcrResult,
         ocr_image_px_size: tuple[int, int],
+        mode: PageMode,
     ) -> None:
         """Append a new page with a display-layer image and invisible OCR text.
 
@@ -66,6 +119,8 @@ class PdfWriter:
                 overlay as invisible, extractable text.
             ocr_image_px_size: (width, height) in px of the image the OCR was
                 run against; used to compute the px->pt scale factor.
+            mode: Page orientation mode, used to lay out vertical Japanese
+                columns differently from horizontal text (see insert_spec_for).
 
         Raises:
             ValueError: If ocr_image_px_size width or height is zero (would
@@ -92,20 +147,15 @@ class PdfWriter:
         scale_y = page_height_pt / ocr_px_height
 
         for word in ocr_result.words:
-            bbox = word.bbox
-            x_pt = round(bbox.x * scale_x)
-            y_pt = round(bbox.y * scale_y)
-            font_size_pt = max(_MIN_PT, round(bbox.height * scale_y))
+            point, font_size_pt, rotate = insert_spec_for(word, scale_x, scale_y, mode)
 
-            # insert_text's origin is the baseline-left of the first glyph,
-            # while bbox.y is the top of the word's box, so the baseline is
-            # offset down by the (clamped) font size.
             page.insert_text(
-                (x_pt, y_pt + font_size_pt),
+                point,
                 word.text,
                 fontsize=font_size_pt,
                 fontname=_CJK_FONTNAME,
                 render_mode=_INVISIBLE_RENDER_MODE,
+                rotate=rotate,
             )
 
         # On first add_page, convert from in-memory to file-backed document

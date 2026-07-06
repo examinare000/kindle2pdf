@@ -42,14 +42,14 @@
 | 1 | Kindle for Mac で対象書籍を開く | フルスクリーン/イマーシブ表示で UI を減らすと綺麗に取れる |
 | 2 | 本文領域の座標を確認 | `Cmd+Shift+4` でドラッグ中に表示される「左上 x,y」と「幅×高さ」を控える |
 | 3 | キャリブレーション | `uv run kindle2pdf calibrate --rect "x,y,w,h"`（必要に応じ `--display`）で矩形を保存 |
-| 4 | 自動処理 | `uv run kindle2pdf run --mode vertical --title "書名"` 等で開始。縦/横は書籍に合わせる |
-| 5 | 完了確認 | `output/<書名>.pdf` を PDF ビューアで開き、日本語検索・選択を確認 |
+| 4 | 自動処理 | `uv run kindle2pdf run --mode vertical --title "書名"` 等で開始。書籍の綴じ方向（縦書き=vertical / 横書き=horizontal）に合わせる。**vertical 指定時は macOS Sonoma 以降必須** |
+| 5 | 完了確認 | `output/<書名>.pdf` を PDF ビューアで開き、日本語（縦書き含む）検索・選択を確認 |
 
 ### 主なオプション（run）
 | オプション | 意味 |
 |-----------|------|
-| `--mode vertical|horizontal` | 縦書き/横書き |
-| `--turn key|click` / `--turn-direction next|prev` | 送り手段・方向 |
+| `--mode vertical|horizontal` | 書籍の綴じ方向（vertical=右綴じ縦書き、`--turn-direction next` で左矢印を自動選択・macOS Sonoma以降必須 / horizontal=左綴じ横書き、次で右矢印）。OCR エンジンも自動決定（vertical=LiveText / horizontal=Vision） |
+| `--turn key|click` / `--turn-direction next|prev` | ページ送り手段・論理方向（next=読み進める、prev=読み戻す。物理矢印キーは mode が自動決定） |
 | `--click-point x,y` | クリック送りの座標（pt・グローバル）。`--turn click` 時は必須 |
 | `--stop-after` / `--diff-threshold` | 終端の連続一致回数（既定 2）／同一判定の差分しきい値（既定 0.02） |
 | `--title` / `--author` | PDF メタ・ファイル名（省略時はウィンドウから取得を試行、失敗時は `book`） |
@@ -82,7 +82,8 @@
 | ページが送られない | アクセシビリティ未許可 / `cliclick` 未導入 | 権限付与、`brew install cliclick` |
 | すぐ終端して数ページで止まる | 差分が小さく同一と誤判定 | 連続一致閾値を上げる、矩形を本文中心に絞る |
 | いつまでも止まらない | 終端が検出できない | `--max-pages` を設定（安全弁） |
-| PDF で文字検索できない | テキスト層の挿入不備 | フォント/挿入方式を見直す（設計: `PdfWriter`） |
+| PDF で文字検索できない（特に縦書き） | テキスト層の挿入不備 / 旧版での縦書き未対応 | v0.2.3 以降では vertical モードで LiveText 使用。旧版(≤0.2.2)で生成した縦書き PDF は検索不可（Vision は縦書き非対応）→ v0.2.3 以降で再生成 |
 | テキスト位置が本文とズレる | px→pt 倍率の不整合（キャプチャ px と領域 pt の対応） | 領域が正しいか確認（テキスト層は OCR 画像 px → ページ pt 倍率で配置） |
 | 途中で落ちた | クラッシュ・中断 | 同じ `--output-dir`・同じ書名で再実行し追記再開（起動時に PDF とチェックポイントを突合）。完了済みの本はチェックポイントが自動削除されるため新規扱い |
-| 縦書きで抽出テキストの順序が乱れる | OCR 語順 | 本アプリは読み順ソート済み。乱れる場合は縦/横モード指定を確認 |
+| 縦書きで抽出テキストの順序が乱れる | OCR 語順 / mode 指定誤り | 本アプリは読み順ソート済み（右列→左列→列内上→下）。乱れる場合は `--mode vertical` を確認 |
+| `--mode vertical` で ImportError（ocrmac） | macOS Sonoma 未満（LiveText 非対応） | 縦書き OCR は macOS Sonoma 以降必須。OS をアップデートするか、該当書籍は `--mode horizontal` で読み込み |

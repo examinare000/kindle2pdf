@@ -11,24 +11,26 @@ OCR して**検索可能 PDF（原本画像 + 不可視テキスト層）**と�
 
 ## 主な機能
 
-- **自動ページ送り** — キー送出（→/←）または指定座標クリックで次/前ページへ送る
+- **自動ページ送り** — キー送出（左/右矢印は mode が自動決定）または指定座標クリックで読み進める/戻す
+- **書籍の綴じ方向対応** — vertical（右綴じ縦書き日本語）/ horizontal（左綴じ横書き）を指定。
+  キー選択・OCR エンジン・PDF テキスト配置が自動最適化
 - **安定待ちキャプチャ** — ページめくりアニメーションの完了を差分検出で待ってから取り込む
 - **終端自動検出** — 同一ページが連続 `--stop-after` 回（既定 2）続いたら巻末とみなし停止。
   `--max-pages`（既定 999）の安全弁付き
-- **日本語 OCR（縦書き対応）** — Apple Vision（ocrmac）で認識し、横書きは上→下・左→右、
-  縦書きは右列→左列・列内上→下の読み順にソート
-- **検索可能 PDF** — 原本画像を表示層に、OCR テキストを不可視層に重ねてページ単位で追記。
-  Title/Author メタデータ埋め込み
+- **日本語 OCR（縦書き対応）** — mode に応じて OCR バックエンド選択（vertical=ocrmac LiveText・macOS Sonoma以降 / horizontal=Vision）。
+  読み順ソート（水平は上→下・左→右、縦は右列→左列→列内上→下）で全文品質確保
+- **検索可能 PDF** — 原本画像を表示層に、OCR テキストを「px→pt 倍率」で不可視層に重ねてページ追記。
+  縦列は rotate=270・正確な文字ピッチで配置し検索可能化。Title/Author メタデータ埋め込み
 - **中断復帰** — ページごとに増分保存＋チェックポイント記録。同じ出力先・同じ書名で
   再実行すると途中から追記再開（完了時にチェックポイントは自動削除）
 - **画像最適化（任意）** — 縮小・グレースケール・JPEG 圧縮でファイルサイズを抑制。
-  未指定時はロスレス PNG で原本忠実
+  未指定時はロスレス PNG で原本忠実（表示層のみ。テキスト層座標は不変）
 
 ## 動作要件
 
 | 項目 | 内容 |
 |------|------|
-| OS | macOS（Apple Vision 利用のため必須） |
+| OS | macOS 11 以上。縦書き対応（`--mode vertical`）には **macOS Sonoma（14）以降**が必須（LiveText 要件） |
 | Python | 3.12 以上 |
 | パッケージ管理 | [uv](https://docs.astral.sh/uv/) |
 | 外部ツール | `cliclick`（クリック送り `--turn click` を使う場合のみ。`brew install cliclick`） |
@@ -44,20 +46,20 @@ uv sync
 #    計測した矩形をキャリブレーションとして保存（~/.config/kindle2pdf/calibration.json）
 uv run kindle2pdf calibrate --rect "x,y,width,height"
 
-# 2. 自動キャプチャ → OCR → PDF 生成（縦書き書籍の例）
+# 2. 自動キャプチャ → OCR → PDF 生成（縦書き書籍の例、macOS Sonoma以降で実行）
 uv run kindle2pdf run --mode vertical --title "書名"
 ```
 
 出力は `./output/<書名>.pdf`。実行中は Kindle を前面のまま放置し、ウィンドウを
-移動・リサイズしないこと（前面喪失やダイアログの自動検知は未実装）。
+移動・リサイズしないこと（前面喪失やダイアログの自動検知は未実装）。完成後は PDF ビューアで日本語（縦書き含む）の検索・選択で動作を確認してください。
 
 ### `run` の主なオプション
 
 | オプション | 既定 | 意味 |
 |-----------|------|------|
-| `--mode vertical\|horizontal` | （必須） | 縦書き / 横書き |
+| `--mode vertical\|horizontal` | （必須） | 書籍の綴じ方向（vertical=右綴じ縦書き・OCR は LiveText・次で左矢印 / horizontal=左綴じ横書き・OCR は Vision・次で右矢印）。macOS Sonoma 以降が vertical に必須 |
 | `--turn key\|click` | `key` | ページ送り手段（click は `cliclick` が必要） |
-| `--turn-direction next\|prev` | `next` | 送り方向 |
+| `--turn-direction next\|prev` | `next` | 送り論理方向（next=読み進める / prev=読み戻す。物理矢印キーは mode が自動決定） |
 | `--click-point "x,y"` | — | クリック送りの座標（`--turn click` 時は必須） |
 | `--title` / `--author` | — | PDF メタ・ファイル名（title 省略時は Kindle ウィンドウタイトルから取得、失敗時 `book`） |
 | `--output-dir` | `./output` | 出力先ディレクトリ |
