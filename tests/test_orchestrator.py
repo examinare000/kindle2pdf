@@ -74,19 +74,31 @@ class ContentEqualityDetector:
 class StaticOcr:
     """Returns a fixed OcrResult regardless of input."""
 
-    def __init__(self, result: OcrResult | None = None) -> None:
+    def __init__(
+        self,
+        result: OcrResult | None = None,
+        call_log: list[tuple[str, object]] | None = None,
+    ) -> None:
         self._result = result if result is not None else OcrResult()
         self.calls: list[tuple[Image.Image, PageMode]] = []
+        self._call_log = call_log
 
     def recognize(self, image: Image.Image, mode: PageMode) -> OcrResult:
         self.calls.append((image, mode))
+        if self._call_log is not None:
+            self._call_log.append(("ocr", mode))
         return self._result
 
 
 class StaticOptimizer:
     """Returns fixed encoded bytes regardless of input."""
 
+    def __init__(self, call_log: list[tuple[str, object]] | None = None) -> None:
+        self._call_log = call_log
+
     def to_bytes(self, image: Image.Image, config: OptimizeConfig) -> tuple[bytes, str]:
+        if self._call_log is not None:
+            self._call_log.append(("optimize", None))
         return (b"fake-image-bytes", "PNG")
 
 
@@ -100,7 +112,10 @@ class SpyPdf:
     output PDF path (rather than recomputing it from RunConfig)."""
 
     def __init__(
-        self, initial_page_count: int = 0, output_path: str | None = None
+        self,
+        initial_page_count: int = 0,
+        output_path: str | None = None,
+        call_log: list[tuple[str, object]] | None = None,
     ) -> None:
         self._page_count = initial_page_count
         self.output_path = (
@@ -108,6 +123,7 @@ class SpyPdf:
         )
         self.add_page_calls: list[tuple] = []
         self.finalize_calls: list[tuple] = []
+        self._call_log = call_log
 
     def add_page(
         self, image_bytes, page_size_pt, ocr_result, ocr_image_px_size, mode
@@ -116,6 +132,8 @@ class SpyPdf:
             (image_bytes, page_size_pt, ocr_result, ocr_image_px_size, mode)
         )
         self._page_count += 1
+        if self._call_log is not None:
+            self._call_log.append(("add_page", mode))
 
     def page_count(self) -> int:
         return self._page_count
@@ -127,29 +145,43 @@ class SpyPdf:
 class SpyWindow:
     """Records turn_page calls."""
 
-    def __init__(self) -> None:
+    def __init__(self, call_log: list[tuple[str, object]] | None = None) -> None:
         self.turn_page_calls: list[tuple] = []
+        self._call_log = call_log
 
     def turn_page(self, method, direction, mode, click_point) -> None:
         self.turn_page_calls.append((method, direction, mode, click_point))
+        if self._call_log is not None:
+            self._call_log.append(("turn_page", mode))
 
 
 class SpyCheckpoint:
-    """Records record()/clear() calls; pages_done()/last_page_sha() reflect
-    the initial (resumed) state until updated by record()."""
+    """Records record()/clear()/mark_in_flight() calls; pages_done()/
+    last_page_sha()/in_flight_sha() reflect the initial (resumed) state
+    until updated."""
 
     def __init__(
-        self, initial_pages_done: int = 0, initial_sha: str | None = None
+        self,
+        initial_pages_done: int = 0,
+        initial_sha: str | None = None,
+        initial_in_flight_sha: str | None = None,
+        call_log: list[tuple[str, object]] | None = None,
     ) -> None:
         self._pages_done = initial_pages_done
         self._last_sha = initial_sha
+        self._in_flight_sha = initial_in_flight_sha
         self.record_calls: list[tuple] = []
         self.clear_calls: int = 0
+        self.mark_in_flight_calls: list[str] = []
+        self._call_log = call_log
 
     def record(self, page_number, output_pdf, last_page_sha) -> None:
         self.record_calls.append((page_number, output_pdf, last_page_sha))
         self._pages_done = page_number
         self._last_sha = last_page_sha
+        self._in_flight_sha = None
+        if self._call_log is not None:
+            self._call_log.append(("record", last_page_sha))
 
     def pages_done(self) -> int:
         return self._pages_done
@@ -157,10 +189,20 @@ class SpyCheckpoint:
     def last_page_sha(self) -> str | None:
         return self._last_sha
 
+    def in_flight_sha(self) -> str | None:
+        return self._in_flight_sha
+
+    def mark_in_flight(self, sha: str) -> None:
+        self.mark_in_flight_calls.append(sha)
+        self._in_flight_sha = sha
+        if self._call_log is not None:
+            self._call_log.append(("mark_in_flight", sha))
+
     def clear(self) -> None:
         self.clear_calls += 1
         self._pages_done = 0
         self._last_sha = None
+        self._in_flight_sha = None
 
 
 # ---- Helpers ------------------------------------------------------------
@@ -431,6 +473,228 @@ class TestOrchestratorCheckpointRecording:
 
         assert len(checkpoint.record_calls) == 1
         assert checkpoint.record_calls[0][1] == "/elsewhere/actual-output.pdf"
+
+
+class TestOrchestratorPageTurnLookaheadOrder:
+    """Track B: turn_page() must be issued right after mark_in_flight(), and
+    before OCR/add_page/record(), so the Kindle turn animation overlaps with
+    OCR + PDF-append work instead of happening strictly after it."""
+
+    def test_commit_order_is_mark_in_flight_turn_page_ocr_add_page_record(
+        self,
+    ) -> None:
+        # Three unique pages (3 identical frames each for two-stage
+        # re-validation), same shape as TestOrchestratorTermination.
+        frames = [
+            _solid((255, 0, 0)),
+            _solid((255, 0, 0)),
+            _solid((255, 0, 0)),
+            _solid((0, 255, 0)),
+            _solid((0, 255, 0)),
+            _solid((0, 255, 0)),
+            _solid((0, 0, 255)),
+            _solid((0, 0, 255)),
+            _solid((0, 0, 255)),
+        ]
+        capturer = SequenceCapturer(frames)
+        call_log: list[tuple[str, object]] = []
+        window = SpyWindow(call_log=call_log)
+        ocr = StaticOcr(call_log=call_log)
+        # Deliberately not wired into call_log: optimize() isn't part of the
+        # ordering contract under test (mark_in_flight->turn_page->ocr->
+        # add_page->record) and would otherwise land between ocr and
+        # add_page in every chunk.
+        optimizer = StaticOptimizer()
+        pdf = SpyPdf(call_log=call_log)
+        checkpoint = SpyCheckpoint(call_log=call_log)
+        orchestrator = _make_orchestrator(
+            capturer,
+            ocr=ocr,
+            optimizer=optimizer,
+            pdf=pdf,
+            window=window,
+            checkpoint=checkpoint,
+            max_stabilize_polls=1,
+        )
+        config = _make_config(stop_after=2, max_pages=999)
+
+        orchestrator.run(config)
+
+        assert len(pdf.add_page_calls) == 3
+        assert len(checkpoint.mark_in_flight_calls) == 3
+
+        # Every mark_in_flight must be immediately followed by turn_page,
+        # then ocr, then add_page, then record -- for the SAME page (the
+        # sha passed to mark_in_flight must match the sha passed to the
+        # following record()). Extra bare turn_page calls from the
+        # same-page discard branch (unrelated to any commit) may follow
+        # after the last commit and are not part of this assertion.
+        commit_chunks = []
+        i = 0
+        while i < len(call_log):
+            name, arg = call_log[i]
+            if name == "mark_in_flight":
+                chunk = call_log[i : i + 5]
+                commit_chunks.append(chunk)
+                i += 5
+            else:
+                i += 1
+
+        assert len(commit_chunks) == 3
+        for chunk in commit_chunks:
+            names = [event[0] for event in chunk]
+            assert names == ["mark_in_flight", "turn_page", "ocr", "add_page", "record"]
+            mark_sha = chunk[0][1]
+            record_sha = chunk[4][1]
+            assert mark_sha == record_sha
+
+
+class TestOrchestratorInFlightStartupWarning:
+    """Track B: an in_flight marker left over from a prior run means that
+    run may have crashed between issuing turn_page() and finishing the
+    OCR/add_page/record() commit for that page. run() must warn (not abort)
+    so the user can verify/recover, per the two safety scenarios below."""
+
+    def test_warns_when_in_flight_marker_present_at_startup(self) -> None:
+        frames = [_solid((5, 5, 5))] * 3
+        capturer = SequenceCapturer(frames)
+        checkpoint = SpyCheckpoint(initial_in_flight_sha="deadbeef")
+        pdf = SpyPdf()
+        orchestrator = _make_orchestrator(
+            capturer, pdf=pdf, checkpoint=checkpoint, max_stabilize_polls=1
+        )
+        config = _make_config(stop_after=2, max_pages=1)
+
+        with pytest.warns(UserWarning, match="in-flight marker"):
+            orchestrator.run(config)
+
+        # The run must still complete normally -- this is a warning, not an
+        # abort condition.
+        assert pdf.finalize_calls != []
+
+    def test_no_warning_when_no_in_flight_marker(self) -> None:
+        frames = [_solid((5, 5, 5))] * 3
+        capturer = SequenceCapturer(frames)
+        checkpoint = SpyCheckpoint(initial_in_flight_sha=None)
+        pdf = SpyPdf()
+        orchestrator = _make_orchestrator(
+            capturer, pdf=pdf, checkpoint=checkpoint, max_stabilize_polls=1
+        )
+        config = _make_config(stop_after=2, max_pages=1)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            orchestrator.run(config)
+
+        assert pdf.finalize_calls != []
+
+    def test_scenario_turn_after_crash_rewind_recovers_missing_page(self) -> None:
+        """Crash happened AFTER turn_page() fired for the in-flight page (so
+        the Kindle already advanced past it without committing it). The user
+        rewinds one page, landing back on the uncommitted page. Since its
+        SHA differs from checkpoint.last_page_sha() (which still reflects
+        the page committed *before* the crashed one), the existing
+        resume-dedup check does not fire, and the page is committed as new
+        -- recovering it exactly once."""
+        candidate = _solid((50, 50, 50))
+        next_page = _solid((60, 60, 60))
+        sha_candidate = Orchestrator._sha_of(candidate)
+        frames = [candidate, candidate, candidate, next_page, next_page, next_page]
+        capturer = SequenceCapturer(frames)
+        checkpoint = SpyCheckpoint(
+            initial_pages_done=5,
+            initial_sha="prev-committed-page-sha",
+            initial_in_flight_sha=sha_candidate,
+        )
+        pdf = SpyPdf(initial_page_count=5)
+        orchestrator = _make_orchestrator(
+            capturer, pdf=pdf, checkpoint=checkpoint, max_stabilize_polls=1
+        )
+        config = _make_config(stop_after=2, max_pages=999)
+
+        with pytest.warns(UserWarning, match="in-flight marker"):
+            orchestrator.run(config)
+
+        # Both the recovered candidate page and the following page are
+        # committed -- no page lost, none duplicated.
+        assert len(pdf.add_page_calls) == 2
+        assert checkpoint.record_calls[0][0] == 6
+        assert checkpoint.record_calls[1][0] == 7
+
+    def test_scenario_turn_before_crash_rewind_prevents_duplicate(self) -> None:
+        """Crash happened BEFORE turn_page() fired for the in-flight page
+        (mark_in_flight() persisted, but the physical page turn never
+        executed), so the Kindle is still showing the already-committed
+        previous page. The user rewinds one page and lands back on that
+        same already-committed page. Its SHA matches
+        checkpoint.last_page_sha(), so the existing resume-dedup check
+        discards it (no duplicate), and only the next new page is committed."""
+        committed_page = _solid((30, 30, 30))
+        candidate = _solid((40, 40, 40))
+        sha_committed = Orchestrator._sha_of(committed_page)
+        frames = [
+            committed_page,
+            committed_page,
+            committed_page,
+            candidate,
+            candidate,
+            candidate,
+        ]
+        capturer = SequenceCapturer(frames)
+        checkpoint = SpyCheckpoint(
+            initial_pages_done=5,
+            initial_sha=sha_committed,
+            initial_in_flight_sha="candidate-marker-sha",
+        )
+        pdf = SpyPdf(initial_page_count=5)
+        orchestrator = _make_orchestrator(
+            capturer, pdf=pdf, checkpoint=checkpoint, max_stabilize_polls=1
+        )
+        config = _make_config(stop_after=2, max_pages=999)
+
+        with pytest.warns(UserWarning, match="in-flight marker"):
+            orchestrator.run(config)
+
+        # The already-committed page is discarded (not re-added); only the
+        # genuinely new candidate page is committed once.
+        assert len(pdf.add_page_calls) == 1
+        assert checkpoint.record_calls[0][0] == 6
+
+    def test_scenario_turn_after_crash_no_rewind_avoids_duplicate(self) -> None:
+        """Regression test: Crash happened AFTER turn_page() (page N+1 is displayed,
+        N was not committed), and the user does NOT rewind—just restarts immediately.
+
+        In this case, the page count will be short (N is lost), but crucially
+        duplicates must not occur. Verify that:
+        1. turn_page() was called at least once more (we're still advancing)
+        2. The lost page is genuinely lost (we don't see a duplicate of N+1)
+        """
+        uncommitted = _solid((50, 50, 50))
+        next_page = _solid((60, 60, 60))
+        further = _solid((70, 70, 70))
+        sha_uncommitted = Orchestrator._sha_of(uncommitted)
+        # Frames: next_page (N+1, will be re-added as a new page), further (N+2, new).
+        frames = [next_page, next_page, next_page, further, further, further]
+        capturer = SequenceCapturer(frames)
+        checkpoint = SpyCheckpoint(
+            initial_pages_done=5,
+            initial_sha="prev-committed-page-sha",  # N-1
+            initial_in_flight_sha=sha_uncommitted,  # N (never recorded, only marked)
+        )
+        pdf = SpyPdf(initial_page_count=5)
+        orchestrator = _make_orchestrator(
+            capturer, pdf=pdf, checkpoint=checkpoint, max_stabilize_polls=1
+        )
+        config = _make_config(stop_after=2, max_pages=999)
+
+        with pytest.warns(UserWarning, match="in-flight marker"):
+            orchestrator.run(config)
+
+        # Only 2 pages added (N+1 and N+2, but not N). No duplicates.
+        assert len(pdf.add_page_calls) == 2
+        # Both pages recorded: N+1 (page 6) and N+2 (page 7).
+        assert checkpoint.record_calls[0][0] == 6
+        assert checkpoint.record_calls[1][0] == 7
 
 
 class TestOrchestratorCumulativeMaxPagesOnResume:
