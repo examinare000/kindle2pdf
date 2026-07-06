@@ -1,7 +1,7 @@
 # 詳細設計: モジュール
 
 - 対象読者: 開発者・AI エージェント
-- 最終更新日: 2026-07-06
+- 最終更新日: 2026-07-07
 - 関連: `architecture.md` / `pipeline-and-states.md` / `../tech/data-contracts.md`
 
 各モジュールを「責務 / インターフェース契約 / 依存 / エラー処理 / テスト観点」で示す。
@@ -10,9 +10,9 @@
 
 ## models
 - **責務**: 共有する値型・列挙型の定義のみ（ロジックなし）。
-- **契約**: `PageMode` / `TurnMethod` / `TurnDirection` / `ScreenRegion`(pt) / `Rect`(px) / `OcrWord` / `OcrResult`（`full_text` 導出） / `OptimizeConfig` / `RunConfig`（`stop_after`・`diff_threshold`・`click_point` を含む）。
+- **契約**: `PageMode` / `TurnMethod` / `TurnDirection` / `ScreenRegion`(pt) / `Rect`(px) / `OcrWord` / `OcrResult`（`full_text` 導出） / `OptimizeConfig` / `RunConfig`（`stop_after`・`diff_threshold`・`click_point`・`focus_timeout_seconds` を含む）。
 - **依存**: なし。
-- **テスト観点**: ジオメトリ保持、`full_text` の連結、`RunConfig` 既定値（stop_after=2 / diff_threshold=0.02 / max_pages=999 等）。
+- **テスト観点**: ジオメトリ保持、`full_text` の連結、`RunConfig` 既定値（stop_after=2 / diff_threshold=0.02 / max_pages=999 / focus_timeout_seconds=60.0 等）。
 
 ## config_store
 - **責務**: キャリブレーション（`ScreenRegion` + ディスプレイ ID）の JSON 永続化。
@@ -100,16 +100,22 @@
 - **テスト観点**: resolve_display の座標変換と境界外検出、bgra_bytes_to_rgb_image の BGRA→RGB 変換と行パディング、list_displays の Fake、capture_display_rect の bitmap 形式検証と CGImage=None エラー。実キャプチャ（権限・Retina での px≠pt・マルチディスプレイ）は手動 E2E。
 
 ## window_controller（外部境界）
-- **責務**: Kindle の前面化、ウィンドウタイトル取得、ページ送り（キー送出/クリック、綴じ方向対応）。
-- **契約**: `activate()` / `get_window_title() -> str | None` / `turn_page(method, direction, mode, click_point)` / 純粋関数 `key_code_for(direction, mode) -> int` / 純粋関数 `clean_window_title(raw) -> str`（末尾の " - Kindle" 等を除去）。
+- **責務**: Kindle の前面化、ウィンドウタイトル取得、ページ送り（キー送出/クリック、綴じ方向対応）、フォーカス判定・復帰、カーソル退避。
+- **契約**: `activate()` / `get_window_title() -> str | None` / `turn_page(method, direction, mode, click_point)` / `is_frontmost() -> bool` / `ensure_frontmost() -> bool` / `get_window_frame() -> (x,y,w,h)|None` / `park_cursor(region)` / 純粋関数 `key_code_for(direction, mode) -> int` / 純粋関数 `clean_window_title(raw) -> str` / 純粋関数 `parse_window_frame(pos_raw, size_raw) -> frame|None` / 純粋関数 `derive_park_point(region, frame) -> (x,y)` / glue 関数 `frontmost_app_name() -> str|None` / glue 関数 `post_mouse_move(x, y) -> None`。
 - **設計**:
+  - `is_frontmost()`: `frontmost_app_name() == self.process_name`（AppKit NSWorkspace、約 0.01ms）で前面判定。System Events osascript（約 500-600ms）は不採用。
+  - `ensure_frontmost() -> bool`: 判定→activate→0.5s 待機→再判定を最大 3 試行。成功時 True、失敗時 False 返却。
+  - `get_window_frame()`: System Events で front window の position/size を取得、pure 関数 `parse_window_frame` で解析。失敗時 None（見出し window frame 取得不可時は parse して回避）。
+  - `park_cursor(region)`: `get_window_frame()` で Kindle ウィンドウ矩形を取得（失敗時 region fallback）→ pure 関数 `derive_park_point` で右上外側 `(x+w+60, y-60)` を導出 → glue `post_mouse_move` で Quartz CGEventPost の mouse-moved イベント合成で実際に cursor を移動。AppleScript cursor 制御は pointer を動かさないため使わない。
   - `key_code_for(direction, mode)` は mode 依存のキーコード対応:
     - **HORIZONTAL** (left-bound): `NEXT=124`(→)、`PREV=123`(←)。従来通り。
     - **VERTICAL** (right-bound): `NEXT=123`(←)、`PREV=124`(→)。右から左へ読む綴じ方向に対応。
   - `turn_page(method, direction, mode, click_point)` は method を分岐し、key 送出時に mode 別キーコードを使用、click 時に click_point を適用。
   - `click_point` は pt・グローバル座標。タイトル取得失敗時は `None`（呼び出し側が既定名にフォールバック）。
+  - `frontmost_app_name()` / `post_mouse_move()` は glue：テスト時に monkeypatch で Fake に置き換え可。
+  - `parse_window_frame()` / `derive_park_point()` は pure：値ベースで単体テスト可。
 - **エラー処理**: CLICK で `click_point` 未指定は `ValueError`。外部ツール失敗は例外。
-- **テスト観点**: mode 別キーコード対応（HORIZONTAL/VERTICAL 両方）、method 分岐（osascript/cliclick）と引数、click_point 欠如エラー、`clean_window_title` の整形。実操作・実タイトル取得は手動 E2E。
+- **テスト観点**: mode 別キーコード対応（HORIZONTAL/VERTICAL 両方）、method 分岐（osascript/cliclick）と引数、click_point 欠如エラー、`clean_window_title` の整形、`is_frontmost()` の前面判定、`parse_window_frame` の座標解析、`derive_park_point` の右上外側導出、glue 関数の monkeypatch テスト。実操作・実タイトル取得は手動 E2E。
 
 ## calibrator
 - **責務**: `ScreenRegion` の妥当性検証後に ConfigStore へ保存。
@@ -117,10 +123,26 @@
 - **テスト観点**: 正常保存、幅/高さ 0 以下で `InvalidRegionError`。
 
 ## orchestrator
-- **責務**: 依存注入された各モジュールでパイプライン（`pipeline-and-states.md`）を回す。終端・重複・中断復帰・安全弁を適用。先行ページ送り（turn_page を OCR/PDF 追記より先に発行）を実装。
-- **契約**: コンストラクタで `capturer / detector / ocr / optimizer / pdf / window / checkpoint / region` を受け取り、`run(config: RunConfig)` を実行。`stop_after`・`diff_threshold` は `RunConfig` から取得。
-- **起動時チェック**: in_flight_sha が非 None なら UserWarning（turn 後クラッシュの可能性・1 ページ欠落の恐れ・Kindle を 1 ページ戻して再実行すべし）を発行して続行。
+- **責務**: 依存注入された各モジュールでパイプライン（`pipeline-and-states.md`）を回す。終端・重複・中断復帰・安全弁を適用。先行ページ送り（turn_page を OCR/PDF 追記より先に発行）を実装。**毎フレーム前面判定＋フォーカス復帰ルーチン**（NFR-01）を実装。
+- **契約**: コンストラクタで `capturer / detector / ocr / optimizer / pdf / window / checkpoint / region` を受け取り、`run(config: RunConfig)` を実行。`stop_after`・`diff_threshold`・`focus_timeout_seconds` は `RunConfig` から取得。
+- **起動時チェック**: 
+  - in_flight_sha が非 None なら UserWarning（turn 後クラッシュの可能性・1 ページ欠落の恐れ・Kindle を 1 ページ戻して再実行すべし）を発行して続行。
+  - `park_cursor(region)` を 1 回実行（オーバーレイ初期化）。
 - **再開時の整合性検証**: 起動時に `checkpoint.pages_done()` と `pdf.page_count()`（既存 PDF）を突き合わせ、不一致なら警告し安全側に調停（小さい方を採用）。再開直後のキャプチャが `last_page_sha` と一致した場合は「送り未完」とみなし**再追記せずページ送りして続行**する（最終ページの二重追記防止。警告は出さない）。表示位置の大ズレは自動判定しない（運用手順で担保。`pipeline-and-states.md` §5）。
+- **毎フレームフォーカスゲート** （ADR-008）:
+  - 各キャプチャ確定直後に `window.is_frontmost()` 判定
+  - False なら「フレーム破棄→`_recover_focus(config)` 呼び出し→continue（ループ再開）」で、当該フレームが比較・SHA・turn に到達しない（streak 汚染・キー漏れを構造的に防止）
+  - True ならそのまま続行（比較分岐へ）
+- **`_recover_focus(config)` 復帰ルーチン**:
+  1. `ensure_frontmost()` 試行（最大 3 回）。成功なら `park_cursor()` 実行して return（警告なし、自動回復）
+  2. 失敗なら、警告「Kindle が最前面でない。自動再開を待つ」を 1 回発行（同一フォーカス喪失エピソード内で重複発行しない）
+  3. 受動ポーリング（`is_frontmost()` のみ、activate 呼ばない）2 秒間隔、最大 `ceil(focus_timeout_seconds / 2)` 回
+  4. 復帰検出時 → `activate()` + `park_cursor()` して return
+  5. タイムアウト超過 → `RuntimeError("Kindle did not return to front within {focus_timeout_seconds:.0f}s")` で停止（checkpoint 保持、再実行で追記再開）
+- **同一ページ判定時の one-shot recovery** （残余ケース対策）:
+  - `same_streak == 1` のときのみ（連続一致の初回）、「キー送出は効いたが表示反映待ち」の残余ケース用に
+    `activate()` + `park_cursor()` を 1 回実行（その後 turn_page）
+  - `same_streak >= 2` では recovery なし（stop_after の判定に委ねる）
 - **コミット分岐の順序** 新規ページ時：
   1. SHA 計算
   2. `checkpoint.mark_in_flight(sha)` — 進行中マーク（turn 後クラッシュ検出用）
@@ -131,8 +153,8 @@
 - **安全弁の累積判定**: ループ条件は `pages_done_at_start + local_pages < max_pages`（再開を跨いでも上限が有効）。
 - **0 ページ防止**: 1 ページも追記せず終端した場合は空 PDF を生成せずエラー終了する。
 - **完了時のクリア**: `finalize` 成功後に `checkpoint.clear()` を呼び、同一出力先・同一書名の次回実行が前回の再開状態を引き継がないようにする。
-- **依存が満たすメソッド契約**: `capturer.capture(region)` / `detector.is_same_page(a,b)`・`is_stable(frames)` / `ocr.recognize(img,mode)` / `optimizer.to_bytes(img,cfg)` / `pdf.add_page(bytes,page_pt,result,ocr_px)`・`page_count()`・`finalize(title,author)` / `window.turn_page(method,direction,mode,click_point)` / `checkpoint.record(n,path,sha)`・`mark_in_flight(sha)`・`pages_done()`・`last_page_sha()`・`in_flight_sha()`。
-- **テスト観点**: N ユニークページ後に stop_after 連続一致で終端し finalize、終端が来なくても max_pages で停止、重複ページ非追記、0 ページでエラー、再開時に page_count と pages_done 不一致を検出、累積 max_pages が再開を跨いで有効、mark_in_flight/in_flight_sha/record による turn 後クラッシュ検出とリカバリ（prev_sha スキップ分岐）。
+- **依存が満たすメソッド契約**: `capturer.capture(region)` / `detector.is_same_page(a,b)`・`is_stable(frames)` / `ocr.recognize(img,mode)` / `optimizer.to_bytes(img,cfg)` / `pdf.add_page(bytes,page_pt,result,ocr_px)`・`page_count()`・`finalize(title,author)` / `window.turn_page(method,direction,mode,click_point)` / `window.is_frontmost()`・`ensure_frontmost()`・`park_cursor(region)` / `checkpoint.record(n,path,sha)`・`mark_in_flight(sha)`・`pages_done()`・`last_page_sha()`・`in_flight_sha()`。
+- **テスト観点**: N ユニークページ後に stop_after 連続一致で終端し finalize、終端が来なくても max_pages で停止、重複ページ非追記、0 ページでエラー、再開時に page_count と pages_done 不一致を検出、累積 max_pages が再開を跨いで有効、mark_in_flight/in_flight_sha/record による turn 後クラッシュ検出とリカバリ（prev_sha スキップ分岐）、毎フレーム is_frontmost で False フレーム破棄、_recover_focus の自動復帰＋受動ポーリング＋タイムアウト、same_streak==1 の one-shot recovery。
 
 ## cli
 - **責務**: `calibrate`（領域保存）・`run`（設定組み立て → 具象を結線して Orchestrator 起動）。出力 PDF（`<output_dir>/<title>.pdf`）とチェックポイント（`<output_dir>/.<title>.checkpoint.json`、書名スコープ）のパス決定も担う。

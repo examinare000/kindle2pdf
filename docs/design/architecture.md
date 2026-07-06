@@ -1,7 +1,7 @@
 # 詳細設計: アーキテクチャ
 
 - 対象読者: 開発者・AI エージェント
-- 最終更新日: 2026-07-06
+- 最終更新日: 2026-07-07
 - 関連: `../prd/kindle2pdf-prd.md` / `../tech/data-contracts.md` / `modules.md` / `pipeline-and-states.md`
 
 ## 1. 方針

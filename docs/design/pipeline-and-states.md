@@ -1,7 +1,7 @@
 # 詳細設計: パイプライン・状態遷移・終端判定
 
 - 対象読者: 開発者・AI エージェント
-- 最終更新日: 2026-07-06
+- 最終更新日: 2026-07-07
 - 関連: `architecture.md` / `modules.md` / `../tech/data-contracts.md`
 
 ## 1. 処理シーケンス（1 冊の run）
@@ -21,14 +21,24 @@ sequenceDiagram
     CLI->>W: activate()（Kindle 前面化）
     CLI->>O: run(config)
     O->>P: page_count() / K.pages_done() を突合（再開時の整合性検証）
+    O->>W: park_cursor(region)（初期化：オーバーレイ防止）
     loop pages_done_at_start + local < max_pages
         O->>C: capture(region)
         C-->>O: image（px。Retina では pt×backing_scale）
-        alt 直前と同一（変化なし）
-            O->>O: 連続一致カウント++
-            note over O: 連続 stop_after 回で終端 → break
-            O->>W: turn_page(...)（送りのみ・追記しない）
-        else 新規ページ
+        O->>W: is_frontmost()（フォーカスゲート）
+        alt Kindle が前面でない
+            note over O: フレームを破棄
+            O->>O: _recover_focus() へ
+        else Kindle が前面
+            alt 直前と同一（変化なし）
+                O->>O: 連続一致カウント++
+                note over O: 連続 stop_after 回で終端 → break
+                alt same_streak == 1 時
+                    O->>W: activate()（one-shot recovery）
+                    O->>W: park_cursor(region)
+                end
+                O->>W: turn_page(...)（送りのみ・追記しない）
+            else 新規ページ
             note over O: SHA 計算 → in_flight マーク
             O->>K: mark_in_flight(sha)
             O->>W: turn_page(method, direction, mode, click_point)
@@ -43,6 +53,7 @@ sequenceDiagram
             O->>K: record(pages, output_pdf, last_page_sha)
             note over K: in_flight マーク消去
         end
+    end
     end
     alt 追記ページ数 == 0
         O-->>CLI: エラー終了（空 PDF を生成しない）
@@ -152,28 +163,26 @@ turn_page(N) 実行後、OCR/add_page/record 前に中断した場合。
 
 ## 6. 異常系・堅牢性
 
-> ※ 下図の「Kindle 前面喪失検知」「想定外ダイアログ検知」による自動一時停止は
-> **現バージョン未実装（将来拡張）**。現状は Kindle が前面である前提で運用し、
-> 運用手順（`operations/setup-and-usage.md`）で担保する。実装済みの堅牢性は
-> 終端の連続一致＋`max_pages` 安全弁、増分保存＋再開整合性検証、0 ページ防止、
-> 外部コマンド失敗時の CLI エラー化（生トレースバック抑止）。
+**Kindle 前面喪失検知は実装済み** (ADR-008)。毎フレーム前面判定、フォーカス喪失時は
+フレーム破棄 → 警告 → 自動復帰（最大 3 試行）→ 受動ポーリング（activate 呼ばない）
+→ 復帰検出で自動再開 → タイムアウトで中止。想定外ダイアログ検知は将来拡張。
 
 ```mermaid
 flowchart TD
     A[ループ中] --> B{Kindle 前面?}
-    B -- いいえ --> P[一時停止・警告]
+    B -- いいえ --> P[フレーム破棄・一時停止・警告]
     B -- はい --> C{想定外ダイアログ?}
     C -- はい --> P
     C -- いいえ --> D[通常処理継続]
-    P --> E{復帰?}
+    P --> E{復帰<br/>timeoutまで?}
     E -- はい --> D
-    E -- いいえ --> F[停止・チェックポイント保持]
+    E -- いいえ --> F[RuntimeError・チェックポイント保持]
 ```
 
 | 事象 | 対応 |
 |------|------|
-| Kindle 前面喪失 | 一時停止・警告。誤キャプチャ/誤送りを防ぐ（**未実装・将来拡張**。上記注記参照） |
-| 想定外ダイアログ | 一時停止・警告（**未実装・将来拡張**。上記注記参照） |
+| Kindle 前面喪失 | フレーム破棄→一時停止・警告→自動復帰（最大 3 試行）→受動ポーリング（2 秒間隔、activate 呼ばない）→復帰検出で activate + park_cursor して再開。タイムアウト超過で中止（**実装済み**、ADR-008 参照） |
+| 想定外ダイアログ | 一時停止・警告（**未実装・将来拡張**） |
 | キャプチャ失敗（権限等） | 明示エラーで停止。運用手順で権限付与を案内 |
 | OCR 失敗語 | 当該語スキップ、ページ処理は継続（画像は残るため検索性のみ劣化） |
 | 途中クラッシュ | 増分保存 + チェックポイントから再開 |
