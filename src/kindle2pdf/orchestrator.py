@@ -80,6 +80,23 @@ class Orchestrator:
             RuntimeError: If the run ends with zero pages in the PDF, which
                 would otherwise finalize an empty/invalid document.
         """
+        # An in_flight marker surviving from a previous run means that run
+        # may have crashed between issuing turn_page() and finishing the
+        # OCR/add_page/record() commit for that page (Track B lookahead).
+        # Warn rather than abort -- the existing resume-dedup checks below
+        # already make either recovery outcome (page recovered vs. discarded
+        # as a duplicate) safe once the user confirms by rewinding one page.
+        if self._checkpoint.in_flight_sha() is not None:
+            warnings.warn(
+                "Checkpoint has an in-flight marker from a previous run: it "
+                "may have been interrupted after issuing a page turn but "
+                "before finishing that page's OCR/save, which could leave "
+                "one page missing. Turn the Kindle window back one page "
+                "before re-running, then verify the resulting PDF has no "
+                "missing or duplicated pages.",
+                stacklevel=2,
+            )
+
         # Single source of truth for the output path: the injected PdfWriter
         # already owns it (cli.py builds it once). Recomputing it from
         # RunConfig here would risk silent drift from the real file if the
@@ -131,8 +148,20 @@ class Orchestrator:
                 )
                 continue
 
-            # New page content.
+            # New page content. Compute the SHA and mark it in-flight, then
+            # issue turn_page() immediately -- before OCR/encode/add_page --
+            # so the Kindle page-turn animation runs concurrently with that
+            # work instead of strictly after it (Track B lookahead).
             same_streak = 0
+            sha = self._sha_of(settled)
+            self._checkpoint.mark_in_flight(sha)
+            self._window.turn_page(
+                config.turn_method,
+                config.turn_direction,
+                config.mode,
+                config.click_point,
+            )
+
             ocr_result = self._ocr.recognize(settled, config.mode)
             image_bytes, _fmt = self._optimizer.to_bytes(settled, config.optimize)
             self._pdf.add_page(
@@ -144,16 +173,9 @@ class Orchestrator:
             )
             local_pages += 1
 
-            sha = self._sha_of(settled)
             self._checkpoint.record(pages_done_at_start + local_pages, output_pdf, sha)
 
             prev_settled = settled
-            self._window.turn_page(
-                config.turn_method,
-                config.turn_direction,
-                config.mode,
-                config.click_point,
-            )
 
         if self._pdf.page_count() == 0:
             raise RuntimeError(
