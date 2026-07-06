@@ -1,52 +1,99 @@
 # kindle2pdf
 
-Kindle for Mac で開いた書籍を自動でページ送り・画面キャプチャし、Apple Vision で
-OCR して**検索可能 PDF（原本画像 + 不可視テキスト層）**として保存する私的アーカイブ CLI。
+Kindle for Mac で開いた書籍を自動でページ送りしながら画面キャプチャし、Apple Vision で
+OCR して**検索可能 PDF（原本画像 + 不可視テキスト層）**として保存する、macOS 専用の
+私的アーカイブ CLI。生成した PDF は全文検索・引用・AI サービス（NotebookLM 等）への
+読み込みに使える。
 
-> 対象は**自分が正規購入・所有する書籍の私的複製**のみ。生成物の配布・共有は行わない。
-> macOS 専用（画面収録・アクセシビリティの TCC 権限が必要）。DRM 解除は行わない。
+> **利用上の前提**: 対象は自分が正規購入・所有する書籍の私的複製のみ。生成物の配布・
+> 共有は行わない。本アプリは画面表示のキャプチャのみを行い、DRM 解除は行わない。
+> 全処理はローカル完結で、書籍内容を外部送信しない。
 
-## クイックスタート
+## 主な機能
+
+- **自動ページ送り** — キー送出（→/←）または指定座標クリックで次/前ページへ送る
+- **安定待ちキャプチャ** — ページめくりアニメーションの完了を差分検出で待ってから取り込む
+- **終端自動検出** — 同一ページが連続 `--stop-after` 回（既定 2）続いたら巻末とみなし停止。
+  `--max-pages`（既定 999）の安全弁付き
+- **日本語 OCR（縦書き対応）** — Apple Vision（ocrmac）で認識し、横書きは上→下・左→右、
+  縦書きは右列→左列・列内上→下の読み順にソート
+- **検索可能 PDF** — 原本画像を表示層に、OCR テキストを不可視層に重ねてページ単位で追記。
+  Title/Author メタデータ埋め込み
+- **中断復帰** — ページごとに増分保存＋チェックポイント記録。同じ出力先・同じ書名で
+  再実行すると途中から追記再開（完了時にチェックポイントは自動削除）
+- **画像最適化（任意）** — 縮小・グレースケール・JPEG 圧縮でファイルサイズを抑制。
+  未指定時はロスレス PNG で原本忠実
+
+## 動作要件
+
+| 項目 | 内容 |
+|------|------|
+| OS | macOS（Apple Vision 利用のため必須） |
+| Python | 3.12 以上 |
+| パッケージ管理 | [uv](https://docs.astral.sh/uv/) |
+| 外部ツール | `cliclick`（クリック送り `--turn click` を使う場合のみ。`brew install cliclick`） |
+| 権限（TCC） | 実行元ターミナルに **画面収録**（screencapture）と **アクセシビリティ**（キー送出/クリック）を許可 |
+
+## 使い方
 
 ```bash
-# 依存導入（Python 3.12+ / uv）
+# 依存導入
 uv sync
 
-# 1. Kindle の本文領域をキャリブレーション（Cmd+Shift+4 で座標を確認）
+# 1. Kindle for Mac で書籍を開き、本文領域の座標を確認（Cmd+Shift+4 のドラッグ表示で計測）
+#    計測した矩形をキャリブレーションとして保存（~/.config/kindle2pdf/calibration.json）
 uv run kindle2pdf calibrate --rect "x,y,width,height"
 
-# 2. 自動キャプチャ → OCR → PDF 生成（縦書きの例）
+# 2. 自動キャプチャ → OCR → PDF 生成（縦書き書籍の例）
 uv run kindle2pdf run --mode vertical --title "書名"
 ```
 
-出力は `./output/<書名>.pdf`。中断しても同じ `--output-dir`・同じ書名で再実行すれば
-チェックポイントから追記再開される。クリック送り（`--turn click`）を使う場合は
-`brew install cliclick` が必要。
+出力は `./output/<書名>.pdf`。実行中は Kindle を前面のまま放置し、ウィンドウを
+移動・リサイズしないこと（前面喪失やダイアログの自動検知は未実装）。
 
-詳細な手順・権限設定・トラブルシューティングは
-[`docs/operations/setup-and-usage.md`](docs/operations/setup-and-usage.md)、
-ドキュメント全体の索引は [`docs/README.md`](docs/README.md) を参照。
+### `run` の主なオプション
+
+| オプション | 既定 | 意味 |
+|-----------|------|------|
+| `--mode vertical\|horizontal` | （必須） | 縦書き / 横書き |
+| `--turn key\|click` | `key` | ページ送り手段（click は `cliclick` が必要） |
+| `--turn-direction next\|prev` | `next` | 送り方向 |
+| `--click-point "x,y"` | — | クリック送りの座標（`--turn click` 時は必須） |
+| `--title` / `--author` | — | PDF メタ・ファイル名（title 省略時は Kindle ウィンドウタイトルから取得、失敗時 `book`） |
+| `--output-dir` | `./output` | 出力先ディレクトリ |
+| `--stop-after` | `2` | 終端確定までの連続同一ページ回数 |
+| `--diff-threshold` | `0.02` | 同一ページ判定の差分しきい値（0.0–1.0） |
+| `--max-pages` | `999` | 最大キャプチャページ数（再開を跨ぐ累積の安全弁） |
+| `--optimize` / `--max-width` / `--grayscale` / `--jpeg-quality` | 無効 / — / 無効 / `80` | 画像最適化（未指定時はロスレス PNG） |
+
+権限設定・運用上の注意・トラブルシューティングの詳細は
+[`docs/operations/setup-and-usage.md`](docs/operations/setup-and-usage.md) を参照。
+
+## 仕組み
+
+キャプチャ → 安定待ち → 差分判定（重複破棄/終端検出）→ OCR → 画像最適化 →
+PDF 追記（増分保存）→ チェックポイント記録 → ページ送り、を 1 ページずつ回す
+ストリーミング型パイプライン。中間画像を溜めず、クラッシュしても追記済みページを
+失わない。設計の全体像は [`docs/design/architecture.md`](docs/design/architecture.md)、
+決定の経緯は [`docs/adr/`](docs/adr/) を参照。
 
 ## 開発
 
 ```bash
-uv run pytest   # テスト
+uv run pytest   # テスト（212 件）
 ```
 
-設計・要件は `docs/`（PRD / 設計 / ADR / データ契約）に集約している。
+- ドキュメント索引: [`docs/README.md`](docs/README.md)（PRD / 設計 / ADR / データ契約 / 運用）
+- 実装は `src/kindle2pdf/`。OS 境界（screencapture / osascript / cliclick / ocrmac）を
+  分離し、ロジックは依存注入で単体テスト可能にしている
 
-### エージェント指示書について
+### エージェント指示書（開発環境メモ）
 
 本リポジトリは agentDevTemplate を基盤にしており、エージェント指示書
 （`agent-rules/` / `CLAUDE.md` / `AGENT.md` / `GEMINI.md` / `.claude/agents` /
-`.claude/hooks` / 共通 `scripts/`）は agentDevTemplate 実体への **symlink** で参照している
-（正本はテンプレ側。テンプレ更新が自動で反映される）。
-
-clone 直後や symlink 切れ時は、agentDevTemplate を配置した上で再生成/修復する:
+`.claude/hooks` / 共通 `scripts/`）はテンプレート実体への symlink で参照している。
+clone 直後や symlink 切れ時は agentDevTemplate を配置して修復する:
 
 ```bash
-# agent-rules 単体の修復（絶対パス指定推奨）
 AGENT_RULES_SRC="<agentDevTemplate>/agent-rules" bash scripts/setup-agent-rules.sh
 ```
-
-ルールの優先度・一覧は `agent-rules/README.md` を参照。矛盾時は番号が大きいファイルを優先。
