@@ -18,8 +18,9 @@
 
 ### Retina（backing scale）の扱い
 - キャリブレーションで測る領域は **pt**（`Cmd+Shift+4` が報告する値）。
-- `ScreenCapturer` が返す画像の実寸は **px**。Retina では `px = pt × backing_scale`（2 倍等）。
+- Quartz `CGDisplayCreateImageForRect` が返す画像の実寸は **px**。Retina では `px = pt × backing_scale`（2 倍等）。
   backing_scale は仮定せず、`backing_scale = image_px_width / region_pt_width` として実測から導く。
+  Quartz が返す pixel 寸法が実際の backing scale を反映している（OS が自動的に対応）。
 - **PDF ページサイズは pt（= キャリブレーション領域の pt 寸法）で作る**。これにより
   backing scale の異なる書籍間でもページの物理寸法が一貫し、非現実的な巨大ページを防ぐ。
 
@@ -27,7 +28,7 @@
 | 外部系 | 変換責務 |
 |--------|----------|
 | `ocrmac` の bbox（正規化 0〜1・左下原点） | `ocr/apple_vision.py` が `Rect`（px・左上原点）へ変換 |
-| `screencapture -R` の領域 | `screen_capturer.py` が `ScreenRegion`(pt) から組み立て |
+| Quartz `CGDisplayCreateImageForRect` | `screen_capturer.py` が `ScreenRegion`(pt・グローバル) をディスプレイローカル矩形に変換し、raw BGRA ピクセル列を PIL RGB に変換 |
 | PDF ページ（pt・左上原点） | `pdf_writer.py` が「OCR 画像 px → ページ pt」の倍率で bbox を配置 |
 
 ### テキスト層の座標写像（確定仕様）
@@ -127,10 +128,16 @@
 | pages_done | int | 追記済みページ数（再開位置） |
 | output_pdf | str | 出力 PDF パス |
 | last_page_sha | str \| null | 最後に追記したキャプチャ画像の SHA-256（再開時の最終ページ二重追記防止用） |
+| in_flight_sha | str \| null（省略可） | 進行中ページの SHA-256。mark_in_flight() で設定、record() で消去。turn_page() 後クラッシュ検出用。未設定時は JSON から省略（旧形式ファイルとの互換性） |
 
-最小例:
+最小例（新規実行時）:
 ```json
 { "pages_done": 42, "output_pdf": "output/book.pdf", "last_page_sha": "9f8e..." }
+```
+
+クラッシュ中の例（in_flight マーカがある）:
+```json
+{ "pages_done": 42, "output_pdf": "output/book.pdf", "last_page_sha": "9f8e...", "in_flight_sha": "a1b2..." }
 ```
 
 ## 4. 出力ファイル規約
