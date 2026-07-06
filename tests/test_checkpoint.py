@@ -190,6 +190,89 @@ class TestCheckpointClear:
         assert not checkpoint_file.exists()
 
 
+class TestCheckpointInFlight:
+    """Tests for the in_flight marker used to detect a crash between
+    turn_page() and the following OCR/PDF-append/record() (Track B page-turn
+    lookahead): mark_in_flight() persists a marker before turn_page() fires,
+    and record()/clear() erase it once the page is safely committed."""
+
+    def test_new_checkpoint_has_no_in_flight_sha(self, tmp_path: Path) -> None:
+        """New checkpoint starts with no in_flight marker."""
+        checkpoint_file = tmp_path / "checkpoint.json"
+        checkpoint = Checkpoint(checkpoint_file)
+
+        assert checkpoint.in_flight_sha() is None
+
+    def test_mark_in_flight_readable_from_new_instance(self, tmp_path: Path) -> None:
+        """mark_in_flight() persists so a separate Checkpoint instance over
+        the same file (e.g. after a crash and restart) can read it back."""
+        checkpoint_file = tmp_path / "checkpoint.json"
+        checkpoint = Checkpoint(checkpoint_file)
+
+        checkpoint.mark_in_flight("deadbeef")
+
+        second = Checkpoint(checkpoint_file)
+        assert second.in_flight_sha() == "deadbeef"
+
+    def test_mark_in_flight_preserves_existing_state(self, tmp_path: Path) -> None:
+        """mark_in_flight() must not clobber pages_done/output_pdf/last_page_sha
+        already recorded -- it adds a marker on top of the current state."""
+        checkpoint_file = tmp_path / "checkpoint.json"
+        checkpoint = Checkpoint(checkpoint_file)
+        checkpoint.record(3, "/path/to/output.pdf", "abc123")
+
+        checkpoint.mark_in_flight("deadbeef")
+
+        second = Checkpoint(checkpoint_file)
+        assert second.pages_done() == 3
+        assert second.output_pdf() == "/path/to/output.pdf"
+        assert second.last_page_sha() == "abc123"
+        assert second.in_flight_sha() == "deadbeef"
+
+    def test_record_clears_in_flight(self, tmp_path: Path) -> None:
+        """record() (the successful commit) must erase the in_flight marker,
+        both in memory and on disk."""
+        checkpoint_file = tmp_path / "checkpoint.json"
+        checkpoint = Checkpoint(checkpoint_file)
+        checkpoint.mark_in_flight("deadbeef")
+
+        checkpoint.record(1, "/path/to/output.pdf", "abc123")
+
+        assert checkpoint.in_flight_sha() is None
+        second = Checkpoint(checkpoint_file)
+        assert second.in_flight_sha() is None
+
+    def test_clear_clears_in_flight(self, tmp_path: Path) -> None:
+        """clear() (book completion) must erase the in_flight marker too."""
+        checkpoint_file = tmp_path / "checkpoint.json"
+        checkpoint = Checkpoint(checkpoint_file)
+        checkpoint.mark_in_flight("deadbeef")
+
+        checkpoint.clear()
+
+        assert checkpoint.in_flight_sha() is None
+
+    def test_load_legacy_json_without_in_flight_key_returns_none(
+        self, tmp_path: Path
+    ) -> None:
+        """Checkpoint files written before this feature existed have no
+        in_flight_sha key; loading them must not raise and must read as
+        'no marker present' rather than crash on a missing key."""
+        checkpoint_file = tmp_path / "checkpoint.json"
+        legacy_data = {
+            "pages_done": 7,
+            "output_pdf": "/path/to/output.pdf",
+            "last_page_sha": "legacy_sha",
+        }
+        with open(checkpoint_file, "w") as f:
+            json.dump(legacy_data, f)
+
+        checkpoint = Checkpoint(checkpoint_file)
+
+        assert checkpoint.in_flight_sha() is None
+        assert checkpoint.pages_done() == 7
+
+
 class TestCheckpointAtomicity:
     """Tests for atomic write safety."""
 
