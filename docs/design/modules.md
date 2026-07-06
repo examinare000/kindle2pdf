@@ -89,10 +89,11 @@
 - **再開時の整合性検証**: 起動時に `checkpoint.pages_done()` と `pdf.page_count()`（既存 PDF）を突き合わせ、不一致なら警告し安全側に調停（小さい方を採用）。再開直後のキャプチャが `last_page_sha` と一致した場合は「送り未完」とみなし**再追記せずページ送りして続行**する（最終ページの二重追記防止。警告は出さない）。表示位置の大ズレは自動判定しない（運用手順で担保。`pipeline-and-states.md` §5）。
 - **安全弁の累積判定**: ループ条件は `pages_done_at_start + local_pages < max_pages`（再開を跨いでも上限が有効）。
 - **0 ページ防止**: 1 ページも追記せず終端した場合は空 PDF を生成せずエラー終了する。
+- **完了時のクリア**: `finalize` 成功後に `checkpoint.clear()` を呼び、同一出力先・同一書名の次回実行が前回の再開状態を引き継がないようにする。
 - **依存が満たすメソッド契約**: `capturer.capture(region)` / `detector.is_same_page(a,b)`・`is_stable(frames)` / `ocr.recognize(img,mode)` / `optimizer.to_bytes(img,cfg)` / `pdf.add_page(bytes,page_pt,result,ocr_px)`・`page_count()`・`finalize(title,author)` / `window.turn_page(method,direction,point)` / `checkpoint.record(n,path,sha)`・`pages_done()`・`last_page_sha()`。
 - **テスト観点**: N ユニークページ後に stop_after 連続一致で終端し finalize、終端が来なくても max_pages で停止、重複ページ非追記、0 ページでエラー、再開時に page_count と pages_done 不一致を検出、累積 max_pages が再開を跨いで有効。
 
 ## cli
-- **責務**: `calibrate`（領域保存）・`run`（設定組み立て → 具象を結線して Orchestrator 起動）。
+- **責務**: `calibrate`（領域保存）・`run`（設定組み立て → 具象を結線して Orchestrator 起動）。出力 PDF（`<output_dir>/<title>.pdf`）とチェックポイント（`<output_dir>/.<title>.checkpoint.json`、書名スコープ）のパス決定も担う。
 - **契約（オプション）**: `../tech/data-contracts.md` §5 および PRD 準拠。数値は範囲検証、`title` はサニタイズ、`--turn click` は `--click-point` 必須。`title` 未指定時は `window.get_window_title()`→整形→フォールバック（`book`）。`run` はキャリブレーション未設定で明示エラー・非ゼロ終了。
 - **テスト観点**: calibrate 保存、run 未設定エラー、run が Orchestrator を 1 回起動（モック）、範囲外数値を弾く、危険な title がサニタイズされる、`--turn click` で click_point 欠如をエラーにする。
