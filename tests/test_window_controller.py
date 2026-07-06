@@ -73,8 +73,10 @@ class TestCleanWindowTitle:
 class TestWindowControllerActivate:
     """Tests for WindowController.activate using a mocked subprocess.run."""
 
-    def test_activate_invokes_osascript_with_app_name(self, monkeypatch):
-        """activate() runs osascript with an AppleScript that activates the app."""
+    def test_activate_invokes_osascript_with_first_candidate_app_name(
+        self, monkeypatch
+    ):
+        """activate() tries the first app_names candidate ("Amazon Kindle" by default)."""
         calls = []
 
         def _recording_run(command, check=False):
@@ -84,7 +86,7 @@ class TestWindowControllerActivate:
         monkeypatch.setattr(
             "kindle2pdf.window_controller.subprocess.run", _recording_run
         )
-        controller = WindowController(app_name="Kindle")
+        controller = WindowController()
 
         controller.activate()
 
@@ -94,11 +96,55 @@ class TestWindowControllerActivate:
         assert command == [
             "osascript",
             "-e",
-            'tell application "Kindle" to activate',
+            'tell application "Amazon Kindle" to activate',
         ]
 
-    def test_activate_uses_configured_app_name(self, monkeypatch):
-        """activate() reflects a non-default app_name in the AppleScript."""
+    def test_activate_falls_back_to_second_candidate_on_failure(self, monkeypatch):
+        """When the first candidate fails, activate() retries with the next candidate."""
+        calls = []
+
+        def _recording_run(command, check=False):
+            calls.append(command)
+            if command == [
+                "osascript",
+                "-e",
+                'tell application "Amazon Kindle" to activate',
+            ]:
+                raise subprocess.CalledProcessError(returncode=1, cmd=command)
+            return subprocess.CompletedProcess(command, 0)
+
+        monkeypatch.setattr(
+            "kindle2pdf.window_controller.subprocess.run", _recording_run
+        )
+        controller = WindowController()
+
+        controller.activate()
+
+        assert calls == [
+            ["osascript", "-e", 'tell application "Amazon Kindle" to activate'],
+            ["osascript", "-e", 'tell application "Kindle" to activate'],
+        ]
+
+    def test_activate_raises_when_all_candidates_fail(self, monkeypatch):
+        """When every app_names candidate fails, the last CalledProcessError is raised."""
+        calls = []
+
+        def _failing_run(command, check=False):
+            calls.append(command)
+            raise subprocess.CalledProcessError(returncode=1, cmd=command)
+
+        monkeypatch.setattr(
+            "kindle2pdf.window_controller.subprocess.run", _failing_run
+        )
+        controller = WindowController()
+
+        with pytest.raises(subprocess.CalledProcessError):
+            controller.activate()
+
+        assert len(calls) == 2
+
+    def test_activate_uses_configured_app_names(self, monkeypatch):
+        """activate() reflects a custom app_names tuple in the AppleScript."""
         calls = []
 
         def _recording_run(command, check=False):
@@ -108,15 +154,31 @@ class TestWindowControllerActivate:
         monkeypatch.setattr(
             "kindle2pdf.window_controller.subprocess.run", _recording_run
         )
-        controller = WindowController(app_name="MyKindleApp")
+        controller = WindowController(app_names=("MyKindleApp",))
 
         controller.activate()
 
-        assert calls[0] == [
-            "osascript",
-            "-e",
-            'tell application "MyKindleApp" to activate',
+        assert calls == [
+            ["osascript", "-e", 'tell application "MyKindleApp" to activate']
         ]
+
+    def test_activate_raises_when_app_names_is_empty(self, monkeypatch):
+        """activate() raises ValueError when app_names is empty, without calling subprocess."""
+        calls = []
+
+        def _recording_run(command, check=False):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0)
+
+        monkeypatch.setattr(
+            "kindle2pdf.window_controller.subprocess.run", _recording_run
+        )
+        controller = WindowController(app_names=())
+
+        with pytest.raises(ValueError, match="app_names must not be empty"):
+            controller.activate()
+
+        assert calls == []
 
 
 class TestWindowControllerGetWindowTitle:
@@ -131,7 +193,7 @@ class TestWindowControllerGetWindowTitle:
             )
 
         monkeypatch.setattr("kindle2pdf.window_controller.subprocess.run", _fake_run)
-        controller = WindowController(app_name="Kindle")
+        controller = WindowController()
 
         title = controller.get_window_title()
 
@@ -144,7 +206,7 @@ class TestWindowControllerGetWindowTitle:
             raise subprocess.CalledProcessError(returncode=1, cmd=command)
 
         monkeypatch.setattr("kindle2pdf.window_controller.subprocess.run", _failing_run)
-        controller = WindowController(app_name="Kindle")
+        controller = WindowController()
 
         assert controller.get_window_title() is None
 
@@ -155,9 +217,44 @@ class TestWindowControllerGetWindowTitle:
             return subprocess.CompletedProcess(command, 0, stdout="")
 
         monkeypatch.setattr("kindle2pdf.window_controller.subprocess.run", _fake_run)
-        controller = WindowController(app_name="Kindle")
+        controller = WindowController()
 
         assert controller.get_window_title() is None
+
+    def test_script_targets_default_process_name(self, monkeypatch):
+        """The AppleScript queries process "Kindle" (the process name) by default,
+        independent of the activation app_names."""
+        calls = []
+
+        def _fake_run(command, check=False, capture_output=False, text=False):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0, stdout="Title - Kindle\n")
+
+        monkeypatch.setattr("kindle2pdf.window_controller.subprocess.run", _fake_run)
+        controller = WindowController()
+
+        controller.get_window_title()
+
+        assert len(calls) == 1
+        script = calls[0][2]
+        assert 'process "Kindle"' in script
+
+    def test_script_targets_configured_process_name(self, monkeypatch):
+        """A custom process_name is reflected in the AppleScript's `tell process` clause."""
+        calls = []
+
+        def _fake_run(command, check=False, capture_output=False, text=False):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0, stdout="Title\n")
+
+        monkeypatch.setattr("kindle2pdf.window_controller.subprocess.run", _fake_run)
+        controller = WindowController(process_name="MyProcess")
+
+        controller.get_window_title()
+
+        assert len(calls) == 1
+        script = calls[0][2]
+        assert 'process "MyProcess"' in script
 
 
 class TestWindowControllerTurnPageKey:
@@ -174,7 +271,7 @@ class TestWindowControllerTurnPageKey:
         monkeypatch.setattr(
             "kindle2pdf.window_controller.subprocess.run", _recording_run
         )
-        controller = WindowController(app_name="Kindle")
+        controller = WindowController()
 
         controller.turn_page(TurnMethod.KEY, TurnDirection.NEXT, None)
 
@@ -198,7 +295,7 @@ class TestWindowControllerTurnPageKey:
         monkeypatch.setattr(
             "kindle2pdf.window_controller.subprocess.run", _recording_run
         )
-        controller = WindowController(app_name="Kindle")
+        controller = WindowController()
 
         controller.turn_page(TurnMethod.KEY, TurnDirection.PREV, None)
 
@@ -223,7 +320,7 @@ class TestWindowControllerTurnPageClick:
         monkeypatch.setattr(
             "kindle2pdf.window_controller.subprocess.run", _recording_run
         )
-        controller = WindowController(app_name="Kindle")
+        controller = WindowController()
 
         controller.turn_page(TurnMethod.CLICK, TurnDirection.NEXT, (400, 600))
 
@@ -243,7 +340,7 @@ class TestWindowControllerTurnPageClick:
         monkeypatch.setattr(
             "kindle2pdf.window_controller.subprocess.run", _recording_run
         )
-        controller = WindowController(app_name="Kindle")
+        controller = WindowController()
 
         with pytest.raises(ValueError):
             controller.turn_page(TurnMethod.CLICK, TurnDirection.NEXT, None)

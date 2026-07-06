@@ -9,6 +9,7 @@ untested-in-isolation glue around subprocess.run.
 """
 
 import subprocess
+from collections.abc import Sequence
 
 from kindle2pdf.models import TurnDirection, TurnMethod
 
@@ -64,25 +65,53 @@ def clean_window_title(raw: str | None) -> str:
 class WindowController:
     """Controls the Kindle app window: activation, title, and page turns."""
 
-    def __init__(self, app_name: str = "Kindle") -> None:
+    def __init__(
+        self,
+        app_names: Sequence[str] = ("Amazon Kindle", "Kindle"),
+        process_name: str = "Kindle",
+    ) -> None:
         """Initialize WindowController.
 
         Args:
-            app_name: Name of the application to control, as known to
-                macOS (used in AppleScript `tell application` clauses).
+            app_names: Candidate application names to try, in order, when
+                activating the app (used in AppleScript `tell application`
+                clauses). Multiple candidates are needed because the new
+                Kindle for Mac app bundle is named "Amazon Kindle.app" while
+                older installs are named "Kindle.app" — trying both lets
+                activation succeed regardless of which is installed.
+            process_name: Name of the running process, as known to System
+                Events (used in AppleScript `tell process` clauses). Unlike
+                the app bundle name, the process name has stayed "Kindle"
+                across both app versions.
         """
-        self.app_name = app_name
+        self.app_names = app_names
+        self.process_name = process_name
 
     def activate(self) -> None:
         """Bring the Kindle application to the foreground.
 
+        Tries each name in `app_names` in order until one succeeds, to work
+        around the bundle-name difference between the new Kindle for Mac
+        app ("Amazon Kindle.app") and the classic app ("Kindle.app").
+
         Raises:
-            subprocess.CalledProcessError: If osascript exits non-zero.
+            ValueError: If app_names is empty.
+            subprocess.CalledProcessError: If every candidate in app_names
+                fails (the error from the last candidate is raised).
         """
-        subprocess.run(
-            ["osascript", "-e", f'tell application "{self.app_name}" to activate'],
-            check=True,
-        )
+        error: subprocess.CalledProcessError | None = None
+        for app_name in self.app_names:
+            try:
+                subprocess.run(
+                    ["osascript", "-e", f'tell application "{app_name}" to activate'],
+                    check=True,
+                )
+                return
+            except subprocess.CalledProcessError as exc:
+                error = exc
+        if error is not None:
+            raise error
+        raise ValueError("app_names must not be empty")
 
     def get_window_title(self) -> str | None:
         """Get the frontmost Kindle window's title, cleaned of the app suffix.
@@ -95,7 +124,7 @@ class WindowController:
             The cleaned window title, or None if it could not be retrieved.
         """
         script = (
-            f'tell application "System Events" to tell process "{self.app_name}" '
+            f'tell application "System Events" to tell process "{self.process_name}" '
             "to get title of front window"
         )
         try:
