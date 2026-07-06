@@ -1,6 +1,6 @@
 [project]
 name = "kindle2pdf"
-version = "0.3.0"
+version = "0.3.1"
 description = "Kindle for Mac の書籍を自動キャプチャ・OCR し、検索可能 PDF として私的アーカイブする CLI"
 readme = "README.md"
 authors = [
@@ -12,6 +12,7 @@ dependencies = [
     "ocrmac>=1.0.1",
     "pillow>=12.3.0",
     "pymupdf>=1.28.0",
+    "pyobjc-framework-cocoa>=12.2.1",
     "pyobjc-framework-quartz>=12.2.1",
 ]
 

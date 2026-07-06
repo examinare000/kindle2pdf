@@ -274,6 +274,44 @@ class TestRunCommandValidation:
 
         assert result.exit_code != 0
 
+    def test_focus_timeout_zero_rejected(self, tmp_path):
+        config_path = tmp_path / "calibration.json"
+        runner = CliRunner()
+
+        result = runner.invoke(
+            cli,
+            [
+                "run",
+                "--mode",
+                "vertical",
+                "--focus-timeout",
+                "0",
+                "--config",
+                str(config_path),
+            ],
+        )
+
+        assert result.exit_code != 0
+
+    def test_focus_timeout_negative_rejected(self, tmp_path):
+        config_path = tmp_path / "calibration.json"
+        runner = CliRunner()
+
+        result = runner.invoke(
+            cli,
+            [
+                "run",
+                "--mode",
+                "vertical",
+                "--focus-timeout",
+                "-1",
+                "--config",
+                str(config_path),
+            ],
+        )
+
+        assert result.exit_code != 0
+
     def test_diff_threshold_out_of_range_rejected(self, tmp_path):
         config_path = tmp_path / "calibration.json"
         runner = CliRunner()
@@ -612,6 +650,71 @@ class TestRunCommandWiring:
 
         # Verify PageDetector was initialized with the custom threshold
         mocks["detector"].assert_called_once_with(threshold=0.1)
+
+
+class TestRunCommandFocusTimeoutWiring:
+    """--focus-timeout must reach RunConfig.focus_timeout_seconds, with a
+    60.0s default when the option is omitted."""
+
+    def test_focus_timeout_default_wired_to_run_config(self, tmp_path):
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        try:
+            runner = CliRunner()
+            result = runner.invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code == 0, result.output
+        run_config = mocks["orchestrator"].return_value.run.call_args[0][0]
+        assert run_config.focus_timeout_seconds == 60.0
+
+    def test_focus_timeout_custom_wired_to_run_config(self, tmp_path):
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        try:
+            runner = CliRunner()
+            result = runner.invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--focus-timeout",
+                    "15.5",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code == 0, result.output
+        run_config = mocks["orchestrator"].return_value.run.call_args[0][0]
+        assert run_config.focus_timeout_seconds == 15.5
 
 
 class TestRunCommandCheckpointScope:

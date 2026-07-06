@@ -107,3 +107,4 @@ class RunConfig:
     diff_threshold: float = 0.02
     ocr: str = "apple"
     optimize: OptimizeConfig = field(default_factory=OptimizeConfig)
+    focus_timeout_seconds: float = 60.0

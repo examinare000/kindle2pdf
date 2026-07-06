@@ -229,3 +229,13 @@ class TestRunConfig:
         """Test that RunConfig.mode is required (no default value)."""
         with pytest.raises(TypeError):
             RunConfig()  # type: ignore
+
+    def test_run_config_focus_timeout_default(self) -> None:
+        """Test RunConfig.focus_timeout_seconds defaults to 60.0 seconds."""
+        config = RunConfig(mode=PageMode.VERTICAL)
+        assert config.focus_timeout_seconds == 60.0
+
+    def test_run_config_focus_timeout_custom(self) -> None:
+        """Test RunConfig.focus_timeout_seconds can be customized."""
+        config = RunConfig(mode=PageMode.VERTICAL, focus_timeout_seconds=30.0)
+        assert config.focus_timeout_seconds == 30.0

@@ -143,16 +143,77 @@ class SpyPdf:
 
 
 class SpyWindow:
-    """Records turn_page calls."""
+    """Records turn_page/activate/park_cursor calls. is_frontmost() and
+    ensure_frontmost() default to always-True (Kindle never loses focus) so
+    every pre-existing test -- none of which cares about the focus gate --
+    keeps exercising its own behavior unchanged."""
 
     def __init__(self, call_log: list[tuple[str, object]] | None = None) -> None:
         self.turn_page_calls: list[tuple] = []
+        self.activate_calls: int = 0
+        self.park_cursor_calls: list[object] = []
         self._call_log = call_log
 
     def turn_page(self, method, direction, mode, click_point) -> None:
         self.turn_page_calls.append((method, direction, mode, click_point))
         if self._call_log is not None:
             self._call_log.append(("turn_page", mode))
+
+    def is_frontmost(self) -> bool:
+        return True
+
+    def ensure_frontmost(self) -> bool:
+        return True
+
+    def activate(self) -> None:
+        self.activate_calls += 1
+        if self._call_log is not None:
+            self._call_log.append(("activate", None))
+
+    def park_cursor(self, region) -> None:
+        self.park_cursor_calls.append(region)
+        if self._call_log is not None:
+            self._call_log.append(("park_cursor", None))
+
+
+class ScriptedFocusWindow:
+    """Fake window whose is_frontmost() replays a scripted sequence of
+    booleans (one entry consumed per call, clamped to the last entry once
+    exhausted) so a focus-loss/recovery timeline can be driven
+    deterministically. ensure_frontmost()'s result is fixed for the whole
+    Fake's lifetime (mirrors a real ensure_frontmost() that either succeeds
+    quickly or doesn't, independent of how many times it's called)."""
+
+    def __init__(
+        self,
+        is_frontmost_script: list[bool],
+        ensure_frontmost_result: bool = False,
+    ) -> None:
+        self._script = is_frontmost_script
+        self._index = 0
+        self._ensure_frontmost_result = ensure_frontmost_result
+        self.turn_page_calls: list[tuple] = []
+        self.activate_calls: int = 0
+        self.ensure_frontmost_calls: int = 0
+        self.park_cursor_calls: list[object] = []
+
+    def is_frontmost(self) -> bool:
+        idx = min(self._index, len(self._script) - 1)
+        self._index += 1
+        return self._script[idx]
+
+    def ensure_frontmost(self) -> bool:
+        self.ensure_frontmost_calls += 1
+        return self._ensure_frontmost_result
+
+    def activate(self) -> None:
+        self.activate_calls += 1
+
+    def park_cursor(self, region) -> None:
+        self.park_cursor_calls.append(region)
+
+    def turn_page(self, method, direction, mode, click_point) -> None:
+        self.turn_page_calls.append((method, direction, mode, click_point))
 
 
 class SpyCheckpoint:
@@ -867,6 +928,251 @@ class TestOrchestratorModePropagationToPdf:
 
         assert len(pdf.add_page_calls) == 2
         assert all(call[4] == PageMode.VERTICAL for call in pdf.add_page_calls)
+
+
+class TestOrchestratorInitialCursorPark:
+    """The cursor must be parked away from the capture region once, before
+    the loop starts, as a first line of defense against a stray overlay."""
+
+    def test_park_cursor_called_once_at_run_start(self) -> None:
+        frames = [_solid((5, 5, 5))] * 3
+        capturer = SequenceCapturer(frames)
+        window = SpyWindow()
+        pdf = SpyPdf()
+        orchestrator = _make_orchestrator(
+            capturer, window=window, pdf=pdf, max_stabilize_polls=1
+        )
+        config = _make_config(stop_after=2, max_pages=1)
+
+        orchestrator.run(config)
+
+        assert window.park_cursor_calls == [_make_region()]
+
+
+class TestOrchestratorFocusGate:
+    """A settled frame captured while Kindle is not frontmost must be
+    discarded before it ever reaches comparison, OCR, or PDF/checkpoint
+    mutation -- this is the actual bug fix: a focus-loss induced empty page
+    turn must never be mistaken for the end of the book."""
+
+    def test_gate_failure_skips_comparison_and_commit_entirely(self) -> None:
+        # Note: ContentEqualityDetector.is_stable() also calls is_same_page()
+        # internally as part of _capture_settled()'s stabilization check, so
+        # counting raw is_same_page() calls would conflate that with the
+        # run-loop's own duplicate-page comparison. Instead, assert directly
+        # on the pipeline effects that comparison would trigger if it (or
+        # anything past the gate) ran: none of them should fire.
+        capturer = SequenceCapturer([_solid((1, 1, 1))] * 10)
+        pdf = SpyPdf()
+        checkpoint = SpyCheckpoint()
+        window = ScriptedFocusWindow(
+            is_frontmost_script=[False],
+            ensure_frontmost_result=False,
+        )
+        orchestrator = _make_orchestrator(
+            capturer,
+            pdf=pdf,
+            checkpoint=checkpoint,
+            window=window,
+            max_stabilize_polls=1,
+        )
+        # focus_timeout_seconds=4.0 -> ceil(4.0 / 2.0) = 2 polls before timeout.
+        config = _make_config(focus_timeout_seconds=4.0, max_pages=999, stop_after=2)
+
+        with pytest.warns(UserWarning, match="not frontmost"):
+            with pytest.raises(RuntimeError, match="did not return"):
+                orchestrator.run(config)
+
+        assert checkpoint.mark_in_flight_calls == []
+        assert window.turn_page_calls == []
+        assert pdf.add_page_calls == []
+
+    def test_ensure_frontmost_recovery_no_warning_and_resumes_capture(self) -> None:
+        # Page 1 (1,2,3) is captured while unfocused and discarded; recovery
+        # succeeds via ensure_frontmost() before page 2 (4,5,6) is ever
+        # captured, so only page 2 is committed. stop_after=1 means the
+        # very next duplicate of page 2 ends the run immediately, before
+        # the same-page-discard recovery branch (a different feature) can
+        # fire and confound this test's assertions.
+        frames = [
+            _solid((1, 2, 3)),
+            _solid((1, 2, 3)),
+            _solid((1, 2, 3)),
+            _solid((4, 5, 6)),
+            _solid((4, 5, 6)),
+            _solid((4, 5, 6)),
+        ]
+        capturer = SequenceCapturer(frames)
+        pdf = SpyPdf()
+        window = ScriptedFocusWindow(
+            is_frontmost_script=[False, True, True],
+            ensure_frontmost_result=True,
+        )
+        orchestrator = _make_orchestrator(
+            capturer, pdf=pdf, window=window, max_stabilize_polls=1
+        )
+        config = _make_config(stop_after=1, max_pages=999)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            orchestrator.run(config)
+
+        assert window.ensure_frontmost_calls == 1
+        assert window.activate_calls == 0
+        # One park_cursor() at run start, one more after ensure_frontmost()
+        # recovery -- both for the same region.
+        assert window.park_cursor_calls == [_make_region(), _make_region()]
+        assert len(pdf.add_page_calls) == 1
+
+    def test_passive_poll_recovers_after_multiple_polls_with_one_warning(self) -> None:
+        # Page 1 (1,2,3) is discarded while unfocused; ensure_frontmost()
+        # fails so recovery falls back to passive polling. The first poll
+        # still reports unfocused, the second reports focus restored.
+        # Page 2 (4,5,6) is captured and committed after recovery, and
+        # stop_after=1 ends the run on its very next repeat -- again
+        # sidestepping the unrelated same-page-discard recovery branch.
+        frames = [
+            _solid((1, 2, 3)),
+            _solid((1, 2, 3)),
+            _solid((1, 2, 3)),
+            _solid((4, 5, 6)),
+            _solid((4, 5, 6)),
+            _solid((4, 5, 6)),
+        ]
+        capturer = SequenceCapturer(frames)
+        pdf = SpyPdf()
+        checkpoint = SpyCheckpoint()
+        window = ScriptedFocusWindow(
+            is_frontmost_script=[False, False, True, True],
+            ensure_frontmost_result=False,
+        )
+        orchestrator = _make_orchestrator(
+            capturer, pdf=pdf, checkpoint=checkpoint, window=window, max_stabilize_polls=1
+        )
+        config = _make_config(stop_after=1, max_pages=999, focus_timeout_seconds=6.0)
+
+        with pytest.warns(UserWarning, match="not frontmost") as record:
+            orchestrator.run(config)
+
+        focus_warnings = [w for w in record.list if "not frontmost" in str(w.message)]
+        assert len(focus_warnings) == 1
+        assert window.ensure_frontmost_calls == 1
+        # No activate() during polling itself -- only after focus returns.
+        assert window.activate_calls == 1
+        # One park_cursor() at run start, one more after polling recovery.
+        assert window.park_cursor_calls == [_make_region(), _make_region()]
+        assert len(pdf.add_page_calls) == 1
+        assert checkpoint.record_calls[0][0] == 1
+
+    def test_timeout_raises_after_derived_poll_count_without_finalizing(self) -> None:
+        capturer = SequenceCapturer([_solid((1, 1, 1))] * 10)
+        pdf = SpyPdf()
+        checkpoint = SpyCheckpoint()
+        window = ScriptedFocusWindow(
+            is_frontmost_script=[False],
+            ensure_frontmost_result=False,
+        )
+        sleep_calls: list[float] = []
+        orchestrator = Orchestrator(
+            capturer=capturer,
+            detector=ContentEqualityDetector(),
+            ocr=StaticOcr(),
+            optimizer=StaticOptimizer(),
+            pdf=pdf,
+            window=window,
+            checkpoint=checkpoint,
+            region=_make_region(),
+            sleep=sleep_calls.append,
+            max_stabilize_polls=1,
+        )
+        config = _make_config(focus_timeout_seconds=4.0, max_pages=999, stop_after=2)
+
+        with pytest.warns(UserWarning, match="not frontmost"):
+            with pytest.raises(RuntimeError, match="did not return"):
+                orchestrator.run(config)
+
+        # 2 sleeps for the single _capture_settled call (poll + two-stage
+        # re-validation, since all frames are identical and stabilize
+        # immediately) + ceil(4.0 / 2.0) = 2 focus polls = 4 total.
+        assert len(sleep_calls) == 4
+        assert pdf.finalize_calls == []
+        assert checkpoint.clear_calls == 0
+
+    def test_non_divisible_poll_count_ceiling_rounded_up(self) -> None:
+        # focus_timeout_seconds=5.0 -> ceil(5.0 / 2.0) = 3 polls.
+        # This verifies the non-divisible boundary case where the timeout
+        # does not evenly divide by the poll interval.
+        capturer = SequenceCapturer([_solid((1, 1, 1))] * 10)
+        pdf = SpyPdf()
+        checkpoint = SpyCheckpoint()
+        window = ScriptedFocusWindow(
+            is_frontmost_script=[False],
+            ensure_frontmost_result=False,
+        )
+        sleep_calls: list[float] = []
+        orchestrator = Orchestrator(
+            capturer=capturer,
+            detector=ContentEqualityDetector(),
+            ocr=StaticOcr(),
+            optimizer=StaticOptimizer(),
+            pdf=pdf,
+            window=window,
+            checkpoint=checkpoint,
+            region=_make_region(),
+            sleep=sleep_calls.append,
+            max_stabilize_polls=1,
+        )
+        config = _make_config(focus_timeout_seconds=5.0, max_pages=999, stop_after=2)
+
+        with pytest.warns(UserWarning, match="not frontmost"):
+            with pytest.raises(RuntimeError, match="did not return"):
+                orchestrator.run(config)
+
+        # 2 sleeps for the single _capture_settled call + ceil(5.0 / 2.0) = 3
+        # focus polls = 5 total.
+        assert len(sleep_calls) == 5
+        assert pdf.finalize_calls == []
+        assert checkpoint.clear_calls == 0
+
+
+class TestOrchestratorStaleFocusRecoveryOnDiscard:
+    """A same-page discard while nominally frontmost may mean the physical
+    key press silently failed (a residual case beyond the focus gate
+    itself). Only the FIRST such discard in a streak gets a one-shot
+    activate+park recovery before retrying turn_page; subsequent discards
+    in the same streak do not repeat it, and true end-of-book still
+    terminates at stop_after (FR-07 unchanged)."""
+
+    def test_first_discard_recovers_before_turn_second_does_not(self) -> None:
+        frames = [_solid((9, 9, 9))] * 12
+        capturer = SequenceCapturer(frames)
+        call_log: list[tuple[str, object]] = []
+        window = SpyWindow(call_log=call_log)
+        pdf = SpyPdf()
+        orchestrator = _make_orchestrator(
+            capturer, window=window, pdf=pdf, max_stabilize_polls=1
+        )
+        config = _make_config(stop_after=3, max_pages=999)
+
+        orchestrator.run(config)
+
+        # Only page 1 ever commits; the loop breaks once same_streak hits
+        # stop_after=3 without adding any further page (true end-of-book).
+        assert len(pdf.add_page_calls) == 1
+
+        discard_events = [
+            (name, arg)
+            for name, arg in call_log
+            if name in {"activate", "park_cursor", "turn_page"}
+        ]
+        assert discard_events == [
+            ("park_cursor", None),  # run-start initial cursor park
+            ("turn_page", config.mode),  # from the initial page-1 commit
+            ("activate", None),  # same_streak == 1: one-shot recovery
+            ("park_cursor", None),
+            ("turn_page", config.mode),  # same_streak == 1 retry
+            ("turn_page", config.mode),  # same_streak == 2: no recovery
+        ]
 
 
 class TestOrchestratorCaptureSettledTimeout:
