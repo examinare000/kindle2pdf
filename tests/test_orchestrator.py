@@ -21,6 +21,7 @@ from kindle2pdf.models import (
     TurnMethod,
 )
 from kindle2pdf.orchestrator import Orchestrator
+from kindle2pdf.page_detector import PageDetector
 
 
 # ---- Fakes / Spies -----------------------------------------------------
@@ -1218,3 +1219,72 @@ class TestOrchestratorCaptureSettledTimeout:
 
         # Each distinct frame is a new page; with max_pages=3, expect 3 pages.
         assert len(pdf.add_page_calls) == 3
+
+
+class TestOrchestratorMarginHeavyPageRegression:
+    """Regression coverage with the REAL PageDetector (not a Fake) for the
+    bug where a large-margin page's text change was diluted by whole-image
+    mean averaging, causing the orchestrator to treat a genuine page turn
+    as the end of the book (same_streak reaching stop_after prematurely).
+    """
+
+    def test_margin_heavy_page_turn_does_not_terminate_early(self, text_page_image):
+        # With max_stabilize_polls=1, each _capture_settled needs a stable
+        # pair plus a re-validation capture, so every logical page is
+        # replayed as 3 identical frames (same convention as
+        # TestOrchestratorTermination.test_unique_pages_then_terminate).
+        page_a = text_page_image(bars=[700])
+        # page_b differs from page_a by only the one text-line bar (present
+        # vs absent) -- the exact dilution scenario from
+        # TestMarginHeavyPageDetection.
+        # test_margin_heavy_page_with_moved_text_line_is_not_same_page in
+        # test_page_detector.py.
+        page_b = text_page_image(bars=[])
+        frames = [page_a, page_a, page_a, page_b, page_b, page_b]
+        capturer = SequenceCapturer(frames)
+        pdf = SpyPdf()
+        detector = PageDetector(threshold=0.02)
+        orchestrator = _make_orchestrator(
+            capturer, detector=detector, pdf=pdf, max_stabilize_polls=1
+        )
+        # stop_after=2 with only page_a/page_b/page_b(repeat) in the script:
+        # once page_b is committed, SequenceCapturer keeps replaying page_b,
+        # so the run naturally terminates after both pages are captured.
+        config = _make_config(stop_after=2, max_pages=999)
+
+        orchestrator.run(config)
+
+        # Both pages must be committed -- if the dilution bug were present,
+        # is_same_page(page_a, page_b) would wrongly return True and the run
+        # would stop after only 1 page (misreading page_b as end-of-book).
+        assert len(pdf.add_page_calls) == 2
+        assert pdf.finalize_calls == [("テスト書籍", "著者")]
+
+    def test_margin_heavy_stabilization_converges_without_timeout_warning(
+        self, text_page_image
+    ):
+        # Simulate a page-turn animation mid-flight (bar position swinging
+        # wildly between captures) followed by 3 identical settled frames of
+        # the final margin-heavy page, matching
+        # TestOrchestratorTwoStageRevalidation's convention of asserting no
+        # UserWarning is raised when stabilization genuinely converges.
+        animating = [
+            text_page_image(bars=[50]),
+            text_page_image(bars=[750]),
+            text_page_image(bars=[200]),
+        ]
+        settled_page = text_page_image(bars=[700])
+        frames = animating + [settled_page, settled_page, settled_page]
+        capturer = SequenceCapturer(frames)
+        pdf = SpyPdf()
+        detector = PageDetector(threshold=0.02)
+        orchestrator = _make_orchestrator(
+            capturer, detector=detector, pdf=pdf, max_stabilize_polls=4
+        )
+        config = _make_config(max_pages=1, stop_after=2)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            orchestrator.run(config)
+
+        assert len(pdf.add_page_calls) == 1
