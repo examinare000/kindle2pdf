@@ -26,7 +26,12 @@ from PIL import Image, ImageChops
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from kindle2pdf.models import PageMode, ScreenRegion, TurnDirection  # noqa: E402
+from kindle2pdf.models import (  # noqa: E402
+    PageMode,
+    ScreenRegion,
+    TurnDirection,
+    TurnMethod,
+)
 from kindle2pdf.page_detector import PageDetector  # noqa: E402
 from kindle2pdf.screen_capturer import ScreenCapturer  # noqa: E402
 from kindle2pdf.window_controller import WindowController  # noqa: E402
@@ -111,7 +116,9 @@ def main():
 
         # 次ページへ送信
         print("ページ送信中...")
-        window.turn_page(method="key", direction=direction, mode=mode, click_point=None)
+        window.turn_page(
+            method=TurnMethod.KEY, direction=direction, mode=mode, click_point=None
+        )
 
         # キャプチャ（フレーム確定）
         image, t = capture_with_descriptor(capturer, region, "送信後")
@@ -150,7 +157,7 @@ def main():
     for i in range(turns):
         print(f"逆送信 {i+1}/{turns}...")
         window.turn_page(
-            method="key", direction=reverse_direction, mode=mode, click_point=None
+            method=TurnMethod.KEY, direction=reverse_direction, mode=mode, click_point=None
         )
         time.sleep(0.3)
 
