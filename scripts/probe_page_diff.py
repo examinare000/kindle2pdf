@@ -47,10 +47,15 @@ def load_region() -> ScreenRegion:
 
 
 def old_difference_ratio(a: Image.Image, b: Image.Image) -> float:
-    """旧メトリクス: 64x64 グレースケール縮小の全画素平均差分 / 255。"""
+    """旧メトリクス: 64x64 グレースケール縮小の全画素平均差分 / 255。
+
+    Note: Uses deprecated getdata() API intentionally to faithfully reproduce
+    the old metric for comparison with the new tile-based metric (ADR-009).
+    """
     gray_a = a.convert("L").resize((64, 64), Image.Resampling.LANCZOS)
     gray_b = b.convert("L").resize((64, 64), Image.Resampling.LANCZOS)
     diff = ImageChops.difference(gray_a, gray_b)
+    # Intentional use of deprecated getdata() to reproduce old metric faithfully
     data = diff.getdata()
     return sum(data) / (255.0 * len(data)) if len(data) > 0 else 0.0
 
@@ -63,6 +68,68 @@ def capture_with_descriptor(
     image = capturer.capture(region)
     print(f"  {label} キャプチャ完了 (t={timestamp:.3f})")
     return image, timestamp
+
+
+def restore_reading_position(
+    capturer: ScreenCapturer,
+    region: ScreenRegion,
+    window: WindowController,
+    start_image: Image.Image,
+    detector: PageDetector,
+    mode: PageMode,
+    max_attempts: int,
+) -> bool:
+    """Restore reading position by reversing page turns using content-based matching.
+
+    Sends pages backward one by one, capturing after each send, and compares
+    each new capture against the start_image using the PageDetector's new metric.
+    Stops when the current frame matches the start image (is_same_page).
+
+    Args:
+        capturer: ScreenCapturer instance.
+        region: Screen region to capture.
+        window: WindowController instance.
+        start_image: Reference image from the start position.
+        detector: PageDetector with threshold 0.02.
+        mode: PageMode (horizontal/vertical).
+        max_attempts: Maximum number of reverse turns to attempt.
+
+    Returns:
+        True if restoration succeeded (reached start page), False if max attempts exceeded.
+    """
+    reverse_direction = TurnDirection.PREV
+    print(f"■ 読書位置復帰（内容ベース照合、最大 {max_attempts} 回試行）")
+
+    for attempt in range(max_attempts):
+        print(f"逆送信 {attempt+1}/{max_attempts}...")
+
+        # 逆方向へ1ページ送信
+        window.turn_page(
+            method=TurnMethod.KEY, direction=reverse_direction, mode=mode, click_point=None
+        )
+        time.sleep(0.3)
+
+        # キャプチャ
+        current_image, _ = capture_with_descriptor(capturer, region, "復帰確認中")
+
+        # 開始ページ画像と照合
+        ratio = detector.difference_ratio(start_image, current_image)
+        is_restored = detector.is_same_page(start_image, current_image)
+
+        print(
+            f"  新メトリクス: {ratio:.6f} → "
+            f"{'✓ 復帰完了' if is_restored else '未復帰 (閾値未満)'}"
+        )
+
+        if is_restored:
+            return True
+
+    # 最大試行回数超過
+    print()
+    print("⚠️  警告: 自動復元失敗")
+    print("理由: 最大試行回数を超過しました（先頭または末尾でピン留めの可能性）")
+    print("対応: Kindle の読書位置を手動で確認してください")
+    return False
 
 
 def main():
@@ -106,74 +173,60 @@ def main():
     start_image, start_time = capture_with_descriptor(capturer, region, "開始")
     print()
 
-    # ページ送信ループ
+    # ページ送信ループ（try/finally で例外発生時も復元処理を実行）
     print("■ ページ送信ループ")
     images = [start_image]
     timestamps = [start_time]
 
-    for i in range(turns):
-        print(f"\n--- 送信 {i+1}/{turns} ---")
+    try:
+        for i in range(turns):
+            print(f"\n--- 送信 {i+1}/{turns} ---")
 
-        # 次ページへ送信
-        print("ページ送信中...")
-        window.turn_page(
-            method=TurnMethod.KEY, direction=direction, mode=mode, click_point=None
-        )
+            # 次ページへ送信
+            print("ページ送信中...")
+            window.turn_page(
+                method=TurnMethod.KEY, direction=direction, mode=mode, click_point=None
+            )
 
-        # キャプチャ（フレーム確定）
-        image, t = capture_with_descriptor(capturer, region, "送信後")
-        images.append(image)
-        timestamps.append(t)
+            # キャプチャ（フレーム確定）
+            image, t = capture_with_descriptor(capturer, region, "送信後")
+            images.append(image)
+            timestamps.append(t)
 
-        # 旧・新メトリクス並記比較
-        prev_image = images[-2]
-        curr_image = images[-1]
+            # 旧・新メトリクス並記比較
+            prev_image = images[-2]
+            curr_image = images[-1]
 
-        old_ratio = old_difference_ratio(prev_image, curr_image)
-        new_ratio = detector.difference_ratio(prev_image, curr_image)
+            old_ratio = old_difference_ratio(prev_image, curr_image)
+            new_ratio = detector.difference_ratio(prev_image, curr_image)
 
-        old_same = old_ratio < 0.02
-        new_same = new_ratio < 0.02
+            old_same = old_ratio < 0.02
+            new_same = new_ratio < 0.02
 
-        print(f"  旧メトリクス: {old_ratio:.6f} → {'同一' if old_same else '異なる'}")
-        print(f"  新メトリクス: {new_ratio:.6f} → {'同一' if new_same else '異なる'}")
-        print(f"  判定一致: {'Yes' if old_same == new_same else '⚠️  不一致'}")
+            print(f"  旧メトリクス: {old_ratio:.6f} → {'同一' if old_same else '異なる'}")
+            print(f"  新メトリクス: {new_ratio:.6f} → {'同一' if new_same else '異なる'}")
+            print(f"  判定一致: {'Yes' if old_same == new_same else '⚠️  不一致'}")
 
-        # 静止再キャプチャで安定性確認
-        print("  静止再キャプチャ中...")
-        time.sleep(0.5)
-        still_image, _ = capture_with_descriptor(capturer, region, "静止")
-        still_old = old_difference_ratio(curr_image, still_image)
-        still_new = detector.difference_ratio(curr_image, still_image)
-        print(f"    旧: {still_old:.6f}, 新: {still_new:.6f} "
-              f"({'✓ OK' if still_old < 0.001 and still_new < 0.001 else '⚠️  不安定'})")
-        print()
+            # 静止再キャプチャで安定性確認
+            print("  静止再キャプチャ中...")
+            time.sleep(0.5)
+            still_image, _ = capture_with_descriptor(capturer, region, "静止")
+            still_old = old_difference_ratio(curr_image, still_image)
+            still_new = detector.difference_ratio(curr_image, still_image)
+            print(f"    旧: {still_old:.6f}, 新: {still_new:.6f} "
+                  f"({'✓ OK' if still_old < 0.001 and still_new < 0.001 else '⚠️  不安定'})")
+            print()
 
-    # 逆方向復帰
-    print(f"■ 読書位置復帰（逆方向 {turns} 回）")
-    reverse_direction = (
-        TurnDirection.PREV if direction == TurnDirection.NEXT else TurnDirection.NEXT
-    )
-    for i in range(turns):
-        print(f"逆送信 {i+1}/{turns}...")
-        window.turn_page(
-            method=TurnMethod.KEY, direction=reverse_direction, mode=mode, click_point=None
-        )
-        time.sleep(0.3)
-
-    # 復帰確認
-    print()
-    print("■ 復帰確認")
-    final_image, _ = capture_with_descriptor(capturer, region, "最終")
-    restore_old = old_difference_ratio(start_image, final_image)
-    restore_new = detector.difference_ratio(start_image, final_image)
-    print("開始位置との差分:")
-    print(f"  旧メトリクス: {restore_old:.6f}")
-    print(f"  新メトリクス: {restore_new:.6f}")
-    if restore_old < 0.05 and restore_new < 0.05:
-        print("  ✓ 復帰成功")
-    else:
-        print("  ⚠️  復帰失敗の可能性。Kindle の読書位置を確認してください")
+    finally:
+        # 計測ループ内で例外発生しても必ず復元処理を実行
+        try:
+            max_restore_attempts = turns + 3
+            restore_reading_position(
+                capturer, region, window, start_image, detector, mode, max_restore_attempts
+            )
+        except Exception as e:
+            print(f"⚠️  復元処理中に例外が発生: {e}")
+            print("Kindle の読書位置を手動で確認してください")
 
     print()
     print("=== プローブ完了 ===")
