@@ -102,3 +102,40 @@ def perturb_pixels():
         return perturbed
 
     return _create
+
+
+@pytest.fixture
+def perturb_region_uniform():
+    """Factory fixture that applies a uniform value shift to a rectangular region.
+
+    Used to simulate spatial clustering of small noise (e.g., a block of
+    pixels with slight color drift) or localized content change within a
+    specific area of the image.
+    """
+    def _create(
+        image: Image.Image,
+        region: tuple[int, int, int, int],
+        delta: int = 2,
+    ) -> Image.Image:
+        """Return a copy with a rectangular region shifted by `delta`.
+
+        Args:
+            image: Source image (not mutated).
+            region: (x_start, y_start, x_end, y_end) boundary of region.
+            delta: Amount added to each RGB channel (clamped to 0-255).
+
+        Returns:
+            A new PIL Image with the region's pixels nudged uniformly.
+        """
+        perturbed = image.copy()
+        x_start, y_start, x_end, y_end = region
+        for y in range(y_start, y_end):
+            for x in range(x_start, x_end):
+                r, g, b = perturbed.getpixel((x, y))
+                perturbed.putpixel(
+                    (x, y),
+                    (min(255, r + delta), min(255, g + delta), min(255, b + delta)),
+                )
+        return perturbed
+
+    return _create

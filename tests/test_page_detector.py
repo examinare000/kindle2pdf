@@ -247,6 +247,70 @@ class TestMarginHeavyPageDetection:
 
         assert detector.is_same_page(page, noisy_page) is True
 
+    def test_clustered_subtle_noise_within_tile_same_page(
+        self, text_page_image, perturb_region_uniform
+    ):
+        """Spatially clustered low-amplitude noise (~±3) in a small region
+        (40x50px block, roughly one tile equivalent) must not trigger a
+        false page change. This validates the new tile-max metric is not
+        over-sensitive to uniform drift in a single tile.
+
+        The test creates two images: one with a text bar at y=700, and a
+        variant where a 40x50 block at (280, 300) has all pixels shifted
+        by +3 (simulating slight camera noise or color shift within that
+        region). The max-tile metric should still see them as the same page.
+
+        Measured ratio: 0.000000 (LANCZOS downscaling dilutes the low-amplitude
+        noise to below detection threshold in all tiles).
+        """
+        page = text_page_image(bars=[700])
+        # Perturb a 40x50px region with a uniform +3 delta (subtle, uniform shift)
+        noisy_page = perturb_region_uniform(
+            page, region=(280, 300, 320, 350), delta=3
+        )
+        detector = PageDetector(threshold=0.02)
+
+        # Measure the actual ratio for documentation
+        ratio = detector.difference_ratio(page, noisy_page)
+        # Should remain below threshold (0.02)
+        assert ratio < 0.02, (
+            f"Clustered subtle noise unexpectedly triggered ratio={ratio:.6f} > 0.02. "
+            "The tile-max metric may be over-sensitive to uniform drift."
+        )
+
+        assert detector.is_same_page(page, noisy_page) is True
+
+    def test_clustered_visible_change_is_not_same_page(
+        self, text_page_image, perturb_region_uniform
+    ):
+        """A spatially localized but high-amplitude change (±50 to a 40x50
+        region) is a real content change and must be detected, confirming the
+        tile-max metric's design intent: catch real local changes without
+        over-reacting to global noise.
+
+        This is NOT an over-sensitivity bug; it is the intended behavior. The
+        tile-max metric deliberately isolates changes in a single tile so that
+        margin-heavy pages with tiny text changes are not diluted below the
+        threshold by surrounding white space."""
+        # Use a gray background (150) so that ±50 variation produces a real change.
+        # This ensures the clamping logic doesn't mask the test intent.
+        page = text_page_image(bg=(150, 150, 150), bars=[700])
+        # High-amplitude shift: +50 to every pixel in region (280, 300, 320, 350)
+        changed_page = perturb_region_uniform(
+            page, region=(280, 300, 320, 350), delta=50
+        )
+        detector = PageDetector(threshold=0.02)
+
+        # Measure the actual ratio for documentation
+        ratio = detector.difference_ratio(page, changed_page)
+        # Must exceed threshold to be detected as a real change
+        assert ratio >= 0.02, (
+            f"High-amplitude localized change unexpectedly yielded ratio={ratio:.6f} < 0.02. "
+            "The tile-max metric should have caught this."
+        )
+
+        assert detector.is_same_page(page, changed_page) is False
+
     def test_page_number_only_change_is_not_same_page(self, text_page_image):
         """A page-number block (~12x8px in a 600x800 page) that shifts
         between frames is real content change and must be detected, even
