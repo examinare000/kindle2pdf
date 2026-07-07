@@ -65,7 +65,7 @@ uv run kindle2pdf run --mode vertical --title "書名"
 | `--title` / `--author` | — | PDF メタ・ファイル名（title 省略時は Kindle ウィンドウタイトルから取得、失敗時 `book`） |
 | `--output-dir` | `./output` | 出力先ディレクトリ |
 | `--stop-after` | `2` | 終端確定までの連続同一ページ回数 |
-| `--diff-threshold` | `0.02` | 同一ページ判定の差分しきい値（0.0–1.0） |
+| `--diff-threshold` | `0.02` | 同一ページ判定のタイル最大差分しきい値（0.0–1.0）。旧バージョンで手動調整した場合は再検証推奨 |
 | `--max-pages` | `999` | 最大キャプチャページ数（再開を跨ぐ累積の安全弁） |
 | `--focus-timeout` | `60` | Kindle 前面喪失時の自動復帰待機時間（秒）。超過で中止、checkpoint 保持 |
 | `--optimize` / `--max-width` / `--grayscale` / `--jpeg-quality` | 無効 / — / 無効 / `80` | 画像最適化（未指定時はロスレス PNG） |

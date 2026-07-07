@@ -98,7 +98,7 @@
 | output_dir | str | ./output | 出力先 |
 | max_pages | int(≥1) | 999 | 上限安全弁（**累積ページで判定**。§Orchestrator） |
 | stop_after | int(≥1) | 2 | 同一ページが連続この回数で終端確定（fail-safe に 2） |
-| diff_threshold | float(0〜1) | 0.02 | 同一ページ判定の差分比率しきい値 |
+| diff_threshold | float(0〜1) | 0.02 | 同一ページ判定のタイル最大差分比率のしきい値。余白の大きいページでの本文変化の希釈を排除（ADR-009） |
 | ocr | str | apple | OCR エンジン識別子 |
 | optimize | OptimizeConfig | 無効 | 画像最適化設定 |
 | focus_timeout_seconds | float(>0) | 60.0 | Kindle が前面に復帰するまで待つ最大秒数。超過すると中止し checkpoint を保持（再実行で追記再開） |
