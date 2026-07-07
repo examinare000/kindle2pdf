@@ -214,7 +214,7 @@ def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
     type=click.FloatRange(0, 1),
     default=0.02,
     show_default=True,
-    help="ページ差分判定のしきい値（0.0-1.0）。",
+    help="ページ差分判定のしきい値（0.0-1.0、タイル最大差分比率）。",
 )
 @click.option("--ocr", default="apple", show_default=True, help="使用するOCRエンジン。")
 @click.option("--optimize", is_flag=True, default=False, help="画像最適化を有効にする。")
