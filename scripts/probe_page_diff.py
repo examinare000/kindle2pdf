@@ -107,7 +107,7 @@ def restore_reading_position(
         window.turn_page(
             method=TurnMethod.KEY, direction=reverse_direction, mode=mode, click_point=None
         )
-        time.sleep(0.3)
+        time.sleep(0.8)
 
         # キャプチャ
         current_image, _ = capture_with_descriptor(capturer, region, "復帰確認中")
@@ -168,6 +168,13 @@ def main():
           f"w={region.width}, h={region.height}")
     print()
 
+    # キー送達のため Kindle を最前面化しカーソルを退避（probe_focus_overlay と同じ作法）
+    print("■ Kindle をアクティブ化")
+    window.activate()
+    time.sleep(0.7)
+    window.park_cursor(region)
+    print()
+
     # 初期位置をキャプチャ・シグネチャ記録
     print("■ 初期位置キャプチャ")
     start_image, start_time = capture_with_descriptor(capturer, region, "開始")
@@ -188,7 +195,8 @@ def main():
                 method=TurnMethod.KEY, direction=direction, mode=mode, click_point=None
             )
 
-            # キャプチャ（フレーム確定）
+            # ページめくりアニメーションの完了を待ってからキャプチャ
+            time.sleep(0.8)
             image, t = capture_with_descriptor(capturer, region, "送信後")
             images.append(image)
             timestamps.append(t)
