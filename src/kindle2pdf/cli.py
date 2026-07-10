@@ -6,6 +6,7 @@ into two user-facing commands: `calibrate` (record the Kindle window's
 capture region) and `run` (drive the capture -> OCR -> PDF pipeline).
 """
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -27,7 +28,7 @@ from kindle2pdf.models import (
 from kindle2pdf.ocr.apple_vision import AppleVisionEngine
 from kindle2pdf.orchestrator import Orchestrator
 from kindle2pdf.page_detector import PageDetector
-from kindle2pdf.pdf_writer import PdfWriter
+from kindle2pdf.pdf_writer import PdfWriter, compact_pdf
 from kindle2pdf.screen_capturer import ScreenCapturer
 from kindle2pdf.window_controller import WindowController
 
@@ -363,3 +364,80 @@ def run(
         pdf_writer.close()
 
     click.echo(f"完了しました: {output_pdf}")
+
+
+@cli.command()
+@click.argument(
+    "input_path",
+    metavar="INPUT",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+)
+@click.option(
+    "--output",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="出力先PDFパス（省略時は入力ファイルを in-place で置き換える）。",
+)
+@click.option(
+    "--jpeg-quality",
+    type=click.IntRange(1, 100),
+    default=80,
+    show_default=True,
+    help="再エンコード時のJPEG品質（1-100）。",
+)
+@click.option(
+    "--grayscale/--no-grayscale",
+    default=False,
+    show_default=True,
+    help="再エンコード時にグレースケール化する。",
+)
+@click.option(
+    "--max-width",
+    type=click.IntRange(min=1),
+    default=None,
+    help="再エンコード時の最大幅（px）。",
+)
+@click.option(
+    "--recompress/--no-recompress",
+    default=True,
+    show_default=True,
+    help="画像をJPEG再エンコードする（無効時はゴミ除去のみ）。",
+)
+def compact(
+    input_path: Path,
+    output: Path | None,
+    jpeg_quality: int,
+    grayscale: bool,
+    max_width: int | None,
+    recompress: bool,
+) -> None:
+    """既存のPDFをKindleから再取得せずに圧縮する（ゴミ除去 + 任意で画像再エンコード）。"""
+    original_size = input_path.stat().st_size
+
+    # PyMuPDF cannot perform a non-incremental save back onto the file a
+    # document was opened from, so in-place compaction saves to a sibling
+    # tmp path first and atomically replaces the original afterward.
+    in_place = output is None
+    target: Path = (
+        input_path.with_name(input_path.name + ".tmp") if output is None else output
+    )
+
+    optimize_config = OptimizeConfig(
+        enabled=recompress,
+        max_width=max_width,
+        grayscale=grayscale,
+        jpeg_quality=jpeg_quality,
+    )
+
+    compact_pdf(input_path, target, recompress, optimize_config)
+
+    if in_place:
+        os.replace(target, input_path)
+        result_path = input_path
+    else:
+        result_path = target
+
+    new_size = result_path.stat().st_size
+    click.echo(
+        f"{original_size / 1024 / 1024:.1f}MB -> {new_size / 1024 / 1024:.1f}MB"
+    )

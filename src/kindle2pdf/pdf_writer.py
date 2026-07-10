@@ -5,12 +5,15 @@ overlays the OCR text as an invisible text layer, so the resulting PDF is
 searchable/copyable while preserving the original page layout (ADR-003).
 """
 
+import io
 import os
 from pathlib import Path
 
 import fitz
+from PIL import Image
 
-from kindle2pdf.models import OcrResult, OcrWord, PageMode
+from kindle2pdf.image_optimizer import ImageOptimizer
+from kindle2pdf.models import OcrResult, OcrWord, OptimizeConfig, PageMode
 
 # Builtin CJK font name for fitz.Page.insert_text/insert_textbox. PyMuPDF ships
 # this font internally, so no external font file is required, and it is what
@@ -244,3 +247,54 @@ class PdfWriter:
             # Should not reach here: add_page() converts to file-backed before
             # calling _persist(). But provide fallback just in case.
             self._doc.save(self.output_path)
+
+
+def compact_pdf(
+    input_path: Path,
+    output_path: Path,
+    recompress: bool,
+    optimize_config: OptimizeConfig,
+) -> None:
+    """Compact an already-generated PDF: garbage-collect unused objects and
+    optionally re-encode its display images, without touching the invisible
+    OCR text layer (words are never re-inserted or moved).
+
+    Args:
+        input_path: Path to the existing PDF to compact.
+        output_path: Destination path for the compacted PDF. Must differ
+            from input_path -- PyMuPDF cannot perform a non-incremental save
+            back onto the file a document was opened from. Callers wanting
+            in-place compaction should save to a temp path and atomically
+            replace the original (see `cli.compact`).
+        recompress: If True, every unique embedded image (deduplicated by
+            xref, since the same image object can be referenced by multiple
+            pages) is re-encoded via ImageOptimizer.to_bytes according to
+            optimize_config. If False, only garbage collection/deflate is
+            performed and images are left as-is.
+        optimize_config: Passed through to ImageOptimizer.to_bytes when
+            recompress is True.
+    """
+    doc = fitz.open(input_path)
+    try:
+        if recompress:
+            optimizer = ImageOptimizer()
+            seen_xrefs: set[int] = set()
+            for page in doc:
+                for image_info in page.get_images(full=True):
+                    xref = image_info[0]
+                    if xref in seen_xrefs:
+                        continue
+                    seen_xrefs.add(xref)
+
+                    extracted = doc.extract_image(xref)
+                    pil_image = Image.open(io.BytesIO(extracted["image"]))
+                    # Force full decode now, before the source bytes/image
+                    # object go out of scope on the next loop iteration.
+                    pil_image.load()
+
+                    new_bytes, _fmt = optimizer.to_bytes(pil_image, optimize_config)
+                    page.replace_image(xref, stream=new_bytes)
+
+        doc.save(output_path, garbage=4, deflate=True, clean=True)
+    finally:
+        doc.close()

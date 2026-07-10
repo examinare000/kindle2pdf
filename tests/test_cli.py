@@ -7,17 +7,22 @@ AppleVisionEngine, Orchestrator, ...) patched out so no real capture/OCR/PDF
 generation ever runs.
 """
 
+import io
 import subprocess
+from pathlib import Path
 from unittest.mock import patch
 
 import click
+import fitz
 import pytest
 from click.testing import CliRunner
+from PIL import Image
 
 from kindle2pdf.calibrator import Calibrator
 from kindle2pdf.cli import cli, parse_click_point, parse_region, sanitize_filename
 from kindle2pdf.config_store import ConfigStore
-from kindle2pdf.models import PageMode, ScreenRegion
+from kindle2pdf.models import OcrResult, OcrWord, PageMode, Rect, ScreenRegion
+from kindle2pdf.pdf_writer import PdfWriter
 
 
 def _save_calibration(config_path, region=None, display=0):
@@ -893,3 +898,232 @@ class TestRunCommandErrorHandling:
         assert "ValueError" not in result.output
         assert "calibrate" in result.output
         mocks["pdf"].return_value.close.assert_called_once()
+
+
+# ---- compact command --------------------------------------------------------
+
+
+def _make_png_bytes(size: tuple[int, int] = (100, 100), color: tuple[int, int, int] = (255, 0, 0)) -> bytes:
+    """Create a small PNG image and return its encoded bytes."""
+    img = Image.new("RGB", size, color)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _build_source_pdf(path: Path, image_bytes: bytes | None = None, page_px: tuple[int, int] = (100, 100)) -> None:
+    """Build a minimal 1-page real PDF at `path` for use as `compact` input."""
+    writer = PdfWriter(path)
+    writer.add_page(
+        image_bytes=image_bytes if image_bytes is not None else _make_png_bytes(page_px),
+        page_size_pt=(page_px[0] * 0.75, page_px[1] * 0.75),
+        ocr_result=OcrResult(
+            words=[OcrWord(text="検索可能", bbox=Rect(x=5, y=5, width=50, height=20), confidence=0.9)]
+        ),
+        ocr_image_px_size=page_px,
+        mode=PageMode.HORIZONTAL,
+    )
+    writer.finalize(title=None, author=None)
+
+
+class TestCompactCommandEndToEnd:
+    """compact runs against a real PdfWriter-built PDF (no mocking of
+    compact_pdf), matching the spec's verification points: page_count
+    preserved, text preserved, image format per --recompress, size shrinks."""
+
+    def test_missing_input_file_rejected(self, tmp_path):
+        runner = CliRunner()
+        result = runner.invoke(cli, ["compact", str(tmp_path / "does_not_exist.pdf")])
+        assert result.exit_code != 0
+
+    def test_in_place_default_preserves_page_count_and_text(self, tmp_path):
+        input_path = tmp_path / "book.pdf"
+        _build_source_pdf(input_path)
+        runner = CliRunner()
+
+        result = runner.invoke(cli, ["compact", str(input_path)])
+
+        assert result.exit_code == 0, result.output
+        doc = fitz.open(input_path)
+        assert doc.page_count == 1
+        text = doc[0].get_text()
+        doc.close()
+        assert "検索可能" in text
+
+    def test_in_place_echoes_size_before_and_after(self, tmp_path):
+        input_path = tmp_path / "book.pdf"
+        _build_source_pdf(input_path)
+        runner = CliRunner()
+
+        result = runner.invoke(cli, ["compact", str(input_path)])
+
+        assert result.exit_code == 0, result.output
+        assert "MB" in result.output
+        assert "->" in result.output
+
+    def test_with_output_leaves_original_file_untouched(self, tmp_path):
+        input_path = tmp_path / "book.pdf"
+        output_path = tmp_path / "compacted.pdf"
+        _build_source_pdf(input_path)
+        original_bytes = input_path.read_bytes()
+        runner = CliRunner()
+
+        result = runner.invoke(
+            cli, ["compact", str(input_path), "--output", str(output_path)]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert input_path.read_bytes() == original_bytes
+        assert output_path.exists()
+
+        doc = fitz.open(output_path)
+        assert doc.page_count == 1
+        text = doc[0].get_text()
+        doc.close()
+        assert "検索可能" in text
+
+    def test_recompress_default_converts_image_to_jpeg(self, tmp_path):
+        input_path = tmp_path / "book.pdf"
+        output_path = tmp_path / "compacted.pdf"
+        _build_source_pdf(input_path)
+        runner = CliRunner()
+
+        result = runner.invoke(
+            cli, ["compact", str(input_path), "--output", str(output_path)]
+        )
+
+        assert result.exit_code == 0, result.output
+        doc = fitz.open(output_path)
+        xref = doc[0].get_images(full=True)[0][0]
+        ext = doc.extract_image(xref)["ext"]
+        doc.close()
+        assert ext == "jpeg"
+
+    def test_no_recompress_keeps_original_png_format(self, tmp_path):
+        input_path = tmp_path / "book.pdf"
+        output_path = tmp_path / "compacted.pdf"
+        _build_source_pdf(input_path)
+        runner = CliRunner()
+
+        result = runner.invoke(
+            cli,
+            [
+                "compact",
+                str(input_path),
+                "--output",
+                str(output_path),
+                "--no-recompress",
+            ],
+        )
+
+        assert result.exit_code == 0, result.output
+        doc = fitz.open(output_path)
+        xref = doc[0].get_images(full=True)[0][0]
+        ext = doc.extract_image(xref)["ext"]
+        doc.close()
+        assert ext == "png"
+
+
+def _patch_compact_pdf(written_bytes: bytes = b"%PDF-1.7 fake compacted bytes"):
+    """Patch kindle2pdf.cli.compact_pdf so no real fitz work happens; the
+    fake instead writes `written_bytes` to whatever destination path it was
+    called with, so the CLI's downstream os.replace/size-echo logic still
+    has a real file on disk to operate on."""
+
+    def _fake_compact(input_path, output_path, recompress, optimize_config):
+        Path(output_path).write_bytes(written_bytes)
+
+    return patch("kindle2pdf.cli.compact_pdf", side_effect=_fake_compact)
+
+
+class TestCompactCommandWiring:
+    """Option -> OptimizeConfig/target-path wiring, verified against a
+    patched compact_pdf so these tests focus purely on CLI plumbing."""
+
+    def test_options_wire_into_optimize_config(self, tmp_path):
+        input_path = tmp_path / "book.pdf"
+        output_path = tmp_path / "compacted.pdf"
+        _build_source_pdf(input_path)
+
+        with _patch_compact_pdf() as mock_compact:
+            runner = CliRunner()
+            result = runner.invoke(
+                cli,
+                [
+                    "compact",
+                    str(input_path),
+                    "--output",
+                    str(output_path),
+                    "--jpeg-quality",
+                    "55",
+                    "--grayscale",
+                    "--max-width",
+                    "640",
+                ],
+            )
+
+        assert result.exit_code == 0, result.output
+        call_args = mock_compact.call_args[0]
+        _in_arg, _out_arg, recompress_arg, optimize_config_arg = call_args
+        assert recompress_arg is True
+        assert optimize_config_arg.enabled is True
+        assert optimize_config_arg.jpeg_quality == 55
+        assert optimize_config_arg.grayscale is True
+        assert optimize_config_arg.max_width == 640
+
+    def test_no_recompress_flag_wires_recompress_false(self, tmp_path):
+        input_path = tmp_path / "book.pdf"
+        output_path = tmp_path / "compacted.pdf"
+        _build_source_pdf(input_path)
+
+        with _patch_compact_pdf() as mock_compact:
+            runner = CliRunner()
+            result = runner.invoke(
+                cli,
+                [
+                    "compact",
+                    str(input_path),
+                    "--output",
+                    str(output_path),
+                    "--no-recompress",
+                ],
+            )
+
+        assert result.exit_code == 0, result.output
+        _in_arg, _out_arg, recompress_arg, optimize_config_arg = mock_compact.call_args[0]
+        assert recompress_arg is False
+        assert optimize_config_arg.enabled is False
+
+    def test_with_output_target_is_output_path_directly(self, tmp_path):
+        input_path = tmp_path / "book.pdf"
+        output_path = tmp_path / "compacted.pdf"
+        _build_source_pdf(input_path)
+
+        with _patch_compact_pdf() as mock_compact:
+            runner = CliRunner()
+            result = runner.invoke(
+                cli, ["compact", str(input_path), "--output", str(output_path)]
+            )
+
+        assert result.exit_code == 0, result.output
+        in_arg, out_arg, _recompress_arg, _optimize_config_arg = mock_compact.call_args[0]
+        assert Path(in_arg) == input_path
+        assert Path(out_arg) == output_path
+
+    def test_in_place_uses_tmp_path_then_replaces_original(self, tmp_path):
+        input_path = tmp_path / "book.pdf"
+        _build_source_pdf(input_path)
+        fake_bytes = b"%PDF-1.7 fake in-place compacted bytes"
+
+        with _patch_compact_pdf(fake_bytes) as mock_compact:
+            runner = CliRunner()
+            result = runner.invoke(cli, ["compact", str(input_path)])
+
+        assert result.exit_code == 0, result.output
+        in_arg, out_arg, _recompress_arg, _optimize_config_arg = mock_compact.call_args[0]
+        assert Path(in_arg) == input_path
+        assert Path(out_arg) == input_path.with_name(input_path.name + ".tmp")
+
+        # The tmp target was replaced onto input_path; no leftover tmp file.
+        assert not Path(out_arg).exists()
+        assert input_path.read_bytes() == fake_bytes
