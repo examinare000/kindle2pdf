@@ -999,6 +999,28 @@ class TestCompactCommandEndToEnd:
         doc.close()
         assert ext == "jpeg"
 
+    def test_output_same_as_input_raises_clean_error(self, tmp_path):
+        """--output に入力と同一パスを指定するとトレースバック非露出で error.
+
+        PyMuPDF の ValueError（"save to original must be incremental"）を
+        click.ClickException で wrap し、ユーザー向けメッセージを返す。
+        """
+        input_path = tmp_path / "book.pdf"
+        _build_source_pdf(input_path)
+        runner = CliRunner()
+
+        # --output に同じファイルパスを指定（シンボリックリンク経由を含む対応のため resolve() 使用）
+        result = runner.invoke(
+            cli, ["compact", str(input_path), "--output", str(input_path)]
+        )
+
+        assert result.exit_code != 0
+        # Traceback や Python 例外クラス名が漏れていないこと
+        assert "Traceback" not in result.output
+        assert "ValueError" not in result.output
+        # ユーザー向けメッセージが表示されていること
+        assert "--output には入力と異なるパス" in result.output or "in-place" in result.output
+
     def test_no_recompress_keeps_original_png_format(self, tmp_path):
         input_path = tmp_path / "book.pdf"
         output_path = tmp_path / "compacted.pdf"
@@ -1127,3 +1149,28 @@ class TestCompactCommandWiring:
         # The tmp target was replaced onto input_path; no leftover tmp file.
         assert not Path(out_arg).exists()
         assert input_path.read_bytes() == fake_bytes
+
+    def test_compact_pdf_exception_becomes_clean_click_error(self, tmp_path):
+        """compact_pdf が例外を投げたとき、それを click.ClickException でラップする.
+
+        トレースバック露出なし、ユーザー向けメッセージ表示、exit_code != 0。
+        """
+        input_path = tmp_path / "book.pdf"
+        output_path = tmp_path / "compacted.pdf"
+        _build_source_pdf(input_path)
+
+        def _fake_compact_raises(input_p, output_p, recompress, optimize_config):
+            raise ValueError("Test: simulated PDF corruption")
+
+        with patch("kindle2pdf.cli.compact_pdf", side_effect=_fake_compact_raises):
+            runner = CliRunner()
+            result = runner.invoke(
+                cli, ["compact", str(input_path), "--output", str(output_path)]
+            )
+
+        assert result.exit_code != 0
+        # Traceback や Python 例外クラス名が漏れていないこと
+        assert "Traceback" not in result.output
+        assert "ValueError" not in result.output
+        # ユーザー向けメッセージが表示されていること
+        assert "PDF 圧縮に失敗しました" in result.output

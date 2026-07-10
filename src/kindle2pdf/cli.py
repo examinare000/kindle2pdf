@@ -412,11 +412,16 @@ def compact(
     recompress: bool,
 ) -> None:
     """既存のPDFをKindleから再取得せずに圧縮する（ゴミ除去 + 任意で画像再エンコード）。"""
+    # PyMuPDF cannot save back onto a document's open path non-incrementally,
+    # so --output must differ from input_path. In-place compaction uses a tmp
+    # file + atomic replacement instead.
+    if output is not None and input_path.resolve() == output.resolve():
+        raise click.ClickException(
+            "--output には入力と異なるパスを指定してください（in-place 圧縮は --output を省略してください）。"
+        )
+
     original_size = input_path.stat().st_size
 
-    # PyMuPDF cannot perform a non-incremental save back onto the file a
-    # document was opened from, so in-place compaction saves to a sibling
-    # tmp path first and atomically replaces the original afterward.
     in_place = output is None
     target: Path = (
         input_path.with_name(input_path.name + ".tmp") if output is None else output
@@ -429,7 +434,13 @@ def compact(
         jpeg_quality=jpeg_quality,
     )
 
-    compact_pdf(input_path, target, recompress, optimize_config)
+    try:
+        compact_pdf(input_path, target, recompress, optimize_config)
+    except Exception as e:
+        # Surface unexpected compact_pdf failures (e.g., corrupted PDF, I/O errors,
+        # PyMuPDF exceptions) as clean CLI errors rather than raw tracebacks,
+        # matching the error handling pattern used in the run command.
+        raise click.ClickException(f"PDF 圧縮に失敗しました: {e}") from e
 
     if in_place:
         os.replace(target, input_path)
