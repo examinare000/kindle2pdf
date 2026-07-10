@@ -173,11 +173,21 @@ class PdfWriter:
         return self._doc.page_count
 
     def finalize(self, title: str | None, author: str | None) -> None:
-        """Set PDF metadata, persist final state, and close the document.
+        """Set PDF metadata, write a garbage-collected clean save, and close.
 
-        Args:
-            title: PDF Title metadata. Left unchanged if None.
-            author: PDF Author metadata. Left unchanged if None.
+        Every add_page() persists via incremental save (see _persist) so that
+        a mid-run crash cannot lose already-written pages. But each
+        incremental save only appends a delta -- most visibly, fitz rewrites
+        a CJK font's subset as a brand-new object each time a page introduces
+        glyphs the subset doesn't yet contain, rather than updating the
+        existing object in place. Over hundreds of pages those orphaned
+        deltas accumulate into a bloated xref table (observed: 142 pages ->
+        4965 xrefs, 1547MB for 123MB of source images). Since finalize() is
+        the one point where no further incremental append is needed, it can
+        afford a full rewrite: garbage=4 drops every unreferenced object,
+        clean=True sanitizes/merges content streams, and deflate=True
+        recompresses streams -- eliminating the accumulated waste without
+        touching a single pixel or glyph of the actual content.
         """
         metadata = dict(self._doc.metadata)
         if title is not None:
@@ -186,8 +196,14 @@ class PdfWriter:
             metadata["author"] = author
         self._doc.set_metadata(metadata)
 
-        self._persist()
+        # Write the clean copy to a tmp path while the document is still
+        # open (the doc handle becomes unusable after close()), then swap it
+        # into place atomically so a crash mid-write never corrupts the
+        # existing, already-durable output file.
+        tmp_path = self.output_path.with_name(self.output_path.name + ".tmp")
+        self._doc.save(tmp_path, garbage=4, deflate=True, clean=True)
         self.close()
+        os.replace(tmp_path, self.output_path)
 
     def close(self) -> None:
         """Close the underlying document if still open. Idempotent.

@@ -1,6 +1,7 @@
 """Tests for PdfWriter."""
 
 import io
+import random
 
 import fitz
 from PIL import Image
@@ -24,6 +25,38 @@ def _make_ocr_result(text: str = "検索可能", bbox: Rect | None = None) -> Oc
     if bbox is None:
         bbox = Rect(x=10, y=10, width=80, height=20)
     return OcrResult(words=[OcrWord(text=text, bbox=bbox, confidence=0.99)])
+
+
+# Deterministic pseudo-random kanji picker (fixed seed) for
+# _make_dense_kanji_ocr_result, kept separate from the stdlib `random` module
+# state so tests remain order-independent and reproducible.
+_KANJI_POOL = list(
+    "吾輩は猫である名前はまだ無い春はあけぼのやうやう白くなりゆく"
+    "山際すこし明かりて紫だちたる雲細くたなびきたる"
+)
+
+
+def _make_dense_kanji_ocr_result(page_index: int, n_words: int = 30) -> OcrResult:
+    """Create an OcrResult with many words drawn from a varied kanji pool.
+
+    Real book pages carry dozens of distinct-kanji words per page, which is
+    what actually triggers fitz's CJK font-subset growth across incremental
+    saves (a single repeated word does not introduce new glyphs, so it does
+    not reproduce the xref-bloat bug). page_index seeds a local Random
+    instance so each page gets different-but-deterministic text.
+    """
+    rng = random.Random(page_index)
+    words = []
+    for i in range(n_words):
+        text = "".join(rng.choices(_KANJI_POOL, k=rng.randint(2, 6)))
+        words.append(
+            OcrWord(
+                text=text,
+                bbox=Rect(x=10 + (i % 5) * 10, y=10 + i * 20, width=80, height=18),
+                confidence=0.99,
+            )
+        )
+    return OcrResult(words=words)
 
 
 class TestInsertSpecFor:
@@ -392,6 +425,83 @@ class TestPdfWriterIncrementalPersistence:
         doc = fitz.open(output_path)
         assert doc.page_count == 5
         doc.close()
+
+
+class TestPdfWriterFinalizeCleanSave:
+    """Tests for finalize()'s garbage-collecting clean save.
+
+    Each add_page() persists via incremental save (for crash durability),
+    which accumulates orphaned objects in the xref table across many pages.
+    finalize() must rewrite the file with garbage collection so the final
+    output is not bloated by that accumulation.
+    """
+
+    def test_finalize_preserves_all_pages_text_and_metadata(self, tmp_path) -> None:
+        """After finalize(), every page survives the clean-save rewrite with
+        its extractable text intact, alongside the title/author metadata."""
+        output_path = tmp_path / "book.pdf"
+        writer = PdfWriter(output_path)
+
+        page_count = 4
+        for i in range(page_count):
+            writer.add_page(
+                image_bytes=_make_image_bytes(),
+                page_size_pt=(100.0, 100.0),
+                ocr_result=_make_ocr_result(text=f"ページ{i}"),
+                ocr_image_px_size=(100, 100),
+                mode=PageMode.HORIZONTAL,
+            )
+        writer.finalize(title="テスト書籍", author="著者")
+
+        doc = fitz.open(output_path)
+        assert doc.page_count == page_count
+        for i in range(page_count):
+            assert f"ページ{i}" in doc[i].get_text()
+        assert doc.metadata["title"] == "テスト書籍"
+        assert doc.metadata["author"] == "著者"
+        doc.close()
+
+    def test_finalize_clean_save_sweeps_incremental_garbage(self, tmp_path) -> None:
+        """Regression guard for the xref-bloat bug: after many incremental
+        add_page() saves, the finalized file's xref table must not carry
+        forward the orphaned objects those incremental saves accumulated.
+
+        Each page carries many distinct-kanji OCR words (not just one), which
+        is what actually triggers the bloat in production: fitz's CJK font
+        subsetting appends a new font object on nearly every incremental save
+        as new glyphs are encountered, rather than updating one in place. A
+        single-word-per-page fixture does not reproduce this growth, so this
+        test deliberately mirrors a real book page's word density.
+
+        Each page legitimately needs a handful of PDF objects (page dict,
+        content stream, image XObject, font references, etc.), so allow a
+        generous per-page budget -- but far below the unbounded growth an
+        uncollected incremental-save chain produces.
+        """
+        output_path = tmp_path / "book.pdf"
+        writer = PdfWriter(output_path)
+
+        page_count = 15
+        for i in range(page_count):
+            writer.add_page(
+                image_bytes=_make_image_bytes((600, 800)),
+                page_size_pt=(450.0, 600.0),
+                ocr_result=_make_dense_kanji_ocr_result(i),
+                ocr_image_px_size=(600, 800),
+                mode=PageMode.HORIZONTAL,
+            )
+        writer.finalize(title=None, author=None)
+
+        doc = fitz.open(output_path)
+        xref_count = doc.xref_length()
+        doc.close()
+
+        max_reasonable_xrefs = page_count * 10
+        assert xref_count <= max_reasonable_xrefs, (
+            f"xref_length()={xref_count} exceeds budget "
+            f"{max_reasonable_xrefs} for {page_count} pages -- "
+            "incremental-save garbage was not cleaned up by finalize()"
+        )
 
 
 class TestPdfWriterZeroDimensionValidation:
