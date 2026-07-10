@@ -68,7 +68,7 @@ uv run kindle2pdf run --mode vertical --title "書名"
 | `--diff-threshold` | `0.02` | 同一ページ判定のタイル最大差分しきい値（0.0–1.0）。旧バージョンで手動調整した場合は再検証推奨 |
 | `--max-pages` | `999` | 最大キャプチャページ数（再開を跨ぐ累積の安全弁） |
 | `--focus-timeout` | `60` | Kindle 前面喪失時の自動復帰待機時間（秒）。超過で中止、checkpoint 保持 |
-| `--optimize` / `--max-width` / `--grayscale` / `--jpeg-quality` | 無効 / — / 無効 / `80` | 画像最適化（未指定時はロスレス PNG） |
+| `--optimize` / `--no-optimize` / `--max-width` / `--grayscale` / `--jpeg-quality` | 有効 / — / — / 無効 / `80` | 画像最適化（既定で JPEG q80・カラー圧縮。`--no-optimize` でロスレス PNG） |
 
 権限設定・運用上の注意・トラブルシューティングの詳細は
 [`docs/operations/setup-and-usage.md`](docs/operations/setup-and-usage.md) を参照。

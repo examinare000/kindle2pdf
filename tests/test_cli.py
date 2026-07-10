@@ -651,6 +651,75 @@ class TestRunCommandWiring:
         # Verify PageDetector was initialized with the custom threshold
         mocks["detector"].assert_called_once_with(threshold=0.1)
 
+    def test_run_optimize_enabled_by_default(self, tmp_path):
+        """Image optimization must default to on (JPEG q80, color) to avoid
+        PDFs bloating with lossless PNG output when --optimize is omitted."""
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        try:
+            runner = CliRunner()
+            result = runner.invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--title",
+                    "本",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code == 0, result.output
+        run_config = mocks["orchestrator"].return_value.run.call_args[0][0]
+        assert run_config.optimize.enabled is True
+        assert run_config.optimize.jpeg_quality == 80
+        assert run_config.optimize.grayscale is False
+        assert run_config.optimize.max_width is None
+
+    def test_run_no_optimize_disables_optimization(self, tmp_path):
+        """--no-optimize is the escape hatch back to lossless PNG output."""
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        try:
+            runner = CliRunner()
+            result = runner.invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--title",
+                    "本",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                    "--no-optimize",
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code == 0, result.output
+        run_config = mocks["orchestrator"].return_value.run.call_args[0][0]
+        assert run_config.optimize.enabled is False
+
 
 class TestRunCommandFocusTimeoutWiring:
     """--focus-timeout must reach RunConfig.focus_timeout_seconds, with a

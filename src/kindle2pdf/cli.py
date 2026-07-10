@@ -217,7 +217,16 @@ def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
     help="ページ差分判定のしきい値（0.0-1.0、タイル最大差分比率）。",
 )
 @click.option("--ocr", default="apple", show_default=True, help="使用するOCRエンジン。")
-@click.option("--optimize", is_flag=True, default=False, help="画像最適化を有効にする。")
+@click.option(
+    "--optimize/--no-optimize",
+    default=True,
+    show_default=True,
+    help=(
+        "画像最適化（JPEG圧縮）を行うかどうか。テキストは透明レイヤーで検索可能なため、"
+        "表示画像はデフォルトでJPEG圧縮しPDFの肥大化を防ぐ。"
+        "ロスレスPNGで保存したい場合は --no-optimize を指定する。"
+    ),
+)
 @click.option(
     "--max-width",
     type=click.IntRange(min=1),
