@@ -23,8 +23,9 @@ OCR して**検索可能 PDF（原本画像 + 不可視テキスト層）**と�
   縦列は rotate=270・正確な文字ピッチで配置し検索可能化。Title/Author メタデータ埋め込み
 - **中断復帰** — ページごとに増分保存＋チェックポイント記録。同じ出力先・同じ書名で
   再実行すると途中から追記再開（完了時にチェックポイントは自動削除）
-- **画像最適化（任意）** — 縮小・グレースケール・JPEG 圧縮でファイルサイズを抑制。
-  未指定時はロスレス PNG で原本忠実（表示層のみ。テキスト層座標は不変）
+- **画像最適化（既定で有効）** — 表示層を既定で JPEG 圧縮（q80・カラー）しファイルサイズを抑制。
+  検索性は不可視テキスト層が担保する。`--no-optimize` でロスレス PNG に戻せる（縮小・グレースケールも任意指定可。テキスト層座標は不変）
+- **既存 PDF の圧縮（`compact`）** — 生成済み PDF をゴミ除去＋画像再エンコードで縮小（再取得不要。1476MB→59MB 実績）
 
 ## 動作要件
 
@@ -68,9 +69,22 @@ uv run kindle2pdf run --mode vertical --title "書名"
 | `--diff-threshold` | `0.02` | 同一ページ判定のタイル最大差分しきい値（0.0–1.0）。旧バージョンで手動調整した場合は再検証推奨 |
 | `--max-pages` | `999` | 最大キャプチャページ数（再開を跨ぐ累積の安全弁） |
 | `--focus-timeout` | `60` | Kindle 前面喪失時の自動復帰待機時間（秒）。超過で中止、checkpoint 保持 |
-| `--optimize` / `--max-width` / `--grayscale` / `--jpeg-quality` | 無効 / — / 無効 / `80` | 画像最適化（未指定時はロスレス PNG） |
+| `--optimize` / `--no-optimize` / `--max-width` / `--grayscale` / `--jpeg-quality` | 有効 / — / — / 無効 / `80` | 画像最適化（既定で JPEG q80・カラー圧縮。`--no-optimize` でロスレス PNG） |
 
-権限設定・運用上の注意・トラブルシューティングの詳細は
+### `compact` で既存 PDF を圧縮
+
+生成済み PDF を Kindle から再取得することなく、ゴミ除去と画像再エンコードで圧縮する。
+1476MB の PDF を 59MB に圧縮するなどの効果が期待できる。
+
+```bash
+uv run kindle2pdf compact output/book.pdf --jpeg-quality 70 --max-width 800
+```
+
+詳細は [`docs/operations/setup-and-usage.md`](docs/operations/setup-and-usage.md) の「compact コマンド」節を参照。
+
+---
+
+その他の権限設定・運用上の注意・トラブルシューティングの詳細は
 [`docs/operations/setup-and-usage.md`](docs/operations/setup-and-usage.md) を参照。
 
 ## 仕組み
