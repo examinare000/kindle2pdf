@@ -39,9 +39,10 @@ _ENSURE_FRONTMOST_MAX_ATTEMPTS = 3
 # direction: in a right-bound (vertical Japanese) book, advancing to the next
 # page moves the reading position rightward, which Kindle maps to the LEFT
 # arrow key -- the opposite of a left-bound (horizontal) book. Carried over
-# from window_controller.py's mac _KEY_CODES table by analogy; this Windows
-# mapping itself (実機検証対象) has not yet been confirmed against a real
-# right-bound book running under Kindle for PC (see feature spec PoC note).
+# from window_controller.py's mac _KEY_CODES table by analogy, and confirmed
+# against a real right-bound vertical book under the Microsoft Store "Amazon
+# Kindle: Reading App" (2026-07-12 real-hardware verification): Left=next,
+# Right=prev, matching this VERTICAL mapping exactly.
 _VK_LEFT = 0x25
 _VK_RIGHT = 0x27
 _SCAN_LEFT = 0x4B
@@ -421,9 +422,20 @@ def send_key(vk: int, scan: int) -> None:
 
     Thin glue over `SendInput`, isolated so tests can monkeypatch it without
     touching the real Win32 API. Sends via KEYEVENTF_SCANCODE (hardware scan
-    code) rather than the virtual key, since some webview-hosted apps
-    (Kindle for PC's UI is Qt/webview-based) ignore VK-only synthetic input
-    but do honor scan-code input.
+    code) rather than the virtual key.
+
+    Real-hardware testing against the Microsoft Store "Amazon Kindle:
+    Reading App" found that BOTH scan-code and virtual-key arrow input are
+    honored once the reader's content pane has keyboard focus -- so
+    scancode-vs-VK is not actually the deciding factor for whether a
+    synthesized key reaches the app. The real prerequisite is establishing
+    keyboard focus on the content pane in the first place: immediately after
+    opening a book, before any click lands inside the content, arrow keys
+    (either representation) are silently ignored; one click into the
+    content pane establishes focus, and it then stays sticky across
+    foreground switches. Scan-code injection is kept here regardless, since
+    it is at least as compatible as VK injection and this module has no
+    reason to prefer VK.
 
     Args:
         vk: Virtual key code. Kept for signature symmetry with key_codes_for
@@ -501,15 +513,20 @@ class WindowsWindowController:
                 resolving the Kindle window (case-insensitive).
             title_suffixes: Candidate trailing window-title suffixes to
                 strip via window_utils.clean_window_title (first match
-                wins). Kindle for PC 2.7.1's library-view title was
-                confirmed on real hardware to be the account name, not a
-                book title (e.g. "<氏名>さんの Kindle for PC"), so none of
-                these suffixes match it and it passes through unchanged --
-                callers should pass --title explicitly. The reader-view
-                title format is still unconfirmed (the deprecated 2.7.1
-                app could not open a book to check; 実機検証対象), so both a
-                mac-style " - Kindle" and a "Kindle for PC" suffix are kept
-                as tolerant candidates.
+                wins). Confirmed on real hardware (both the legacy Kindle
+                for PC 2.7.1 and the Microsoft Store "Amazon Kindle:
+                Reading App" v1.0.18632): Kindle for PC 2.7.1's
+                library-view title is the account name, not a book title
+                (e.g. "<氏名>さんの Kindle for PC"); the Store app's title is
+                always the literal fixed string "Kindle" -- in both the
+                library view AND the reader view, with no account name or
+                book title ever included. None of these suffixes match
+                either format, so the raw title passes through unchanged
+                in every case -- this is harmless (get_window_title() just
+                returns something unusable as a filename), but it does mean
+                callers should pass --title explicitly on Windows for a
+                meaningful output filename, rather than relying on the
+                window title fallback the way macOS callers can.
             sleep: Wait function used between ensure_frontmost() retry
                 attempts. Defaults to `time.sleep`; tests inject a no-op (or
                 recording stub) to run instantly.
