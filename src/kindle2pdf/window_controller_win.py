@@ -419,10 +419,15 @@ class WindowsWindowController:
                 resolving the Kindle window (case-insensitive).
             title_suffixes: Candidate trailing window-title suffixes to
                 strip via window_utils.clean_window_title (first match
-                wins). Includes both a mac-style " - Kindle" and a
-                "Kindle for PC"-style suffix since Kindle for PC's actual
-                window-title format has not yet been confirmed on real
-                hardware (実機検証対象; see feature spec checklist).
+                wins). Kindle for PC 2.7.1's library-view title was
+                confirmed on real hardware to be the account name, not a
+                book title (e.g. "<氏名>さんの Kindle for PC"), so none of
+                these suffixes match it and it passes through unchanged --
+                callers should pass --title explicitly. The reader-view
+                title format is still unconfirmed (the deprecated 2.7.1
+                app could not open a book to check; 実機検証対象), so both a
+                mac-style " - Kindle" and a "Kindle for PC" suffix are kept
+                as tolerant candidates.
             sleep: Wait function used between ensure_frontmost() retry
                 attempts. Defaults to `time.sleep`; tests inject a no-op (or
                 recording stub) to run instantly.
