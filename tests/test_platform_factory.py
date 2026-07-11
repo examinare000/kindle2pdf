@@ -144,12 +144,44 @@ class TestCreateOcrEngine:
         with pytest.raises(ValueError, match="apple"):
             platform_factory.create_ocr_engine("windows", PageMode.HORIZONTAL)
 
-    def test_windows_on_win32_raises_not_implemented(self, monkeypatch):
-        """Windows OCR (winocr/yomitoku-backed) is not implemented until a later stage."""
+    def test_windows_horizontal_on_win32_returns_windows_ocr_engine(self, monkeypatch):
+        """HORIZONTAL never needs yomitoku, so no preflight/import happens;
+        WindowsOcrEngine's constructor touches no Win32/winocr-only API, so
+        this exercises the real import/instantiation, not a fake."""
         monkeypatch.setattr(platform_factory.sys, "platform", "win32")
 
-        with pytest.raises(NotImplementedError):
-            platform_factory.create_ocr_engine("windows", PageMode.HORIZONTAL)
+        from kindle2pdf.ocr.windows_ocr import WindowsOcrEngine
+
+        engine = platform_factory.create_ocr_engine("windows", PageMode.HORIZONTAL)
+
+        assert isinstance(engine, WindowsOcrEngine)
+
+    def test_windows_vertical_on_win32_preflights_yomitoku_availability(self, monkeypatch):
+        """VERTICAL requires yomitoku; when it is unavailable, create_ocr_engine
+        must fail fast (before Kindle is ever driven) with a ValueError
+        naming the vertical-win extra, rather than deferring the failure
+        until the first VERTICAL page is actually recognized."""
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+        monkeypatch.setattr(
+            platform_factory.importlib.util, "find_spec", lambda name: None
+        )
+
+        with pytest.raises(ValueError, match="vertical-win"):
+            platform_factory.create_ocr_engine("windows", PageMode.VERTICAL)
+
+    def test_windows_vertical_on_win32_returns_engine_when_yomitoku_available(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+        monkeypatch.setattr(
+            platform_factory.importlib.util, "find_spec", lambda name: object()
+        )
+
+        from kindle2pdf.ocr.windows_ocr import WindowsOcrEngine
+
+        engine = platform_factory.create_ocr_engine("windows", PageMode.VERTICAL)
+
+        assert isinstance(engine, WindowsOcrEngine)
 
     def test_unknown_name_raises_value_error(self, monkeypatch):
         monkeypatch.setattr(platform_factory.sys, "platform", "darwin")

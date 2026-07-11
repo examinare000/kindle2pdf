@@ -15,6 +15,7 @@ platform of a given branch.
 """
 
 import ctypes
+import importlib.util
 import sys
 
 from kindle2pdf.models import PageMode
@@ -94,20 +95,20 @@ def create_ocr_engine(name: str, mode: PageMode) -> OcrEngine:
 
     Args:
         name: "apple" or "windows" (the `--ocr` CLI choice).
-        mode: Page orientation mode. Unused for now (AppleVisionEngine
-            dispatches on mode internally at recognize() time); accepted here
-            so the Windows engine (winocr/yomitoku dispatch) can use it once
-            implemented, without changing this function's call sites.
+        mode: Page orientation mode. For "windows" + VERTICAL, this
+            preflights yomitoku's availability (see below) before returning,
+            since WindowsOcrEngine itself dispatches winocr/yomitoku lazily
+            per recognize() call rather than at construction time.
 
     Returns:
         An OcrEngine instance matching name.
 
     Raises:
         ValueError: If name does not match the running platform (e.g. "apple"
-            on Windows), or name is not a recognized engine name. The message
-            names the correct `--ocr` value to use instead.
-        NotImplementedError: "windows" on win32 (winocr/yomitoku engine not
-            implemented yet).
+            on Windows), name is not a recognized engine name, or name is
+            "windows" + mode is VERTICAL but yomitoku is not installed (the
+            `vertical-win` extra was not synced). Each message names the
+            correct fix (a different `--ocr` value, or the extra to sync).
     """
     if name == "apple":
         if sys.platform == "darwin":
@@ -120,9 +121,20 @@ def create_ocr_engine(name: str, mode: PageMode) -> OcrEngine:
 
     if name == "windows":
         if sys.platform == "win32":
-            raise NotImplementedError(
-                "Windows 版のOCRエンジン実装（winocr/yomitoku ベース）は未実装です。"
-            )
+            # Preflight yomitoku's availability before returning the engine
+            # (rather than letting the first VERTICAL recognize() call
+            # discover it missing), so a missing optional dependency fails
+            # fast at CLI startup -- before Kindle's window is ever touched
+            # -- instead of mid-run after several pages have already been
+            # captured.
+            if mode == PageMode.VERTICAL and importlib.util.find_spec("yomitoku") is None:
+                raise ValueError(
+                    "縦書きページのOCR（yomitoku）が未インストールです。"
+                    "`uv sync --extra vertical-win` を実行してください。"
+                )
+            from kindle2pdf.ocr.windows_ocr import WindowsOcrEngine
+
+            return WindowsOcrEngine()
         raise ValueError(
             "「windows」OCRエンジンはWindows専用です。macOSでは --ocr apple を指定してください。"
         )

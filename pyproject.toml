@@ -33,6 +33,11 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "pytest>=9.1.1",
+    # numpy is a real (transitive) dependency of the vertical-win extra
+    # (via yomitoku's own opencv-python/torch deps), needed here only to
+    # unit-test windows_ocr.py's PIL->BGR-ndarray conversion logic for real
+    # without pulling in the full multi-GB torch install for local dev/CI.
+    "numpy>=2.0",
 ]
 
 [tool.pytest.ini_options]
