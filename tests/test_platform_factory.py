@@ -99,11 +99,17 @@ class TestCreateWindowController:
         assert isinstance(controller, FakeWindowController)
         assert created == [controller]
 
-    def test_win32_raises_not_implemented(self, monkeypatch):
-        """Windows window control (ctypes-backed) is not implemented until a later stage."""
+    def test_win32_returns_windows_window_controller_instance(self, monkeypatch):
+        """WindowsWindowController's constructor touches no Win32-only API
+        (ctypes.windll is only referenced inside method bodies), so this
+        exercises the real import/instantiation, not a fake."""
         monkeypatch.setattr(platform_factory.sys, "platform", "win32")
-        with pytest.raises(NotImplementedError):
-            platform_factory.create_window_controller()
+
+        from kindle2pdf.window_controller_win import WindowsWindowController
+
+        controller = platform_factory.create_window_controller()
+
+        assert isinstance(controller, WindowsWindowController)
 
     def test_unsupported_platform_raises_runtime_error(self, monkeypatch):
         monkeypatch.setattr(platform_factory.sys, "platform", "linux")

@@ -72,20 +72,20 @@ def create_window_controller():
     """Create the window controller implementation for the running platform.
 
     Returns:
-        A WindowController (macOS, AppleScript/AppKit-backed) instance.
+        A WindowController (macOS, AppleScript/AppKit-backed) or
+        WindowsWindowController (win32, ctypes-backed) instance.
 
     Raises:
-        NotImplementedError: On win32 (ctypes-backed controller not implemented yet).
-        RuntimeError: On any other platform.
+        RuntimeError: On any platform other than darwin/win32.
     """
     if sys.platform == "darwin":
         from kindle2pdf.window_controller import WindowController
 
         return WindowController()
     if sys.platform == "win32":
-        raise NotImplementedError(
-            "Windows 版のウィンドウ制御実装（ctypes ベース）は未実装です。"
-        )
+        from kindle2pdf.window_controller_win import WindowsWindowController
+
+        return WindowsWindowController()
     raise RuntimeError(f"サポートされていないプラットフォームです: {sys.platform}")
 
 
