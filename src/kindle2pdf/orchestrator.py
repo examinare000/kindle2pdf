@@ -148,8 +148,16 @@ class Orchestrator:
                 and self._sha_of(settled) == prev_sha
             ):
                 # This is the already-committed last page from a prior run,
-                # still on screen. Discard and turn to proceed.
+                # still on screen. Discard and turn to proceed. If this is
+                # also the true end of the book, turn_page() below is a
+                # no-op and the identical frame will be captured again next
+                # iteration -- prev_settled must be primed with it now so
+                # that repeat is caught by the ordinary same-page/
+                # end-of-book detection below, instead of falling through
+                # both checks (prev_sha now cleared, prev_settled still
+                # None) and being wrongly re-added as a "new" page.
                 prev_sha = None  # One-time check: don't repeat on next iteration
+                prev_settled = settled
                 self._window.turn_page(
                     config.turn_method,
                     config.turn_direction,

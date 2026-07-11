@@ -896,6 +896,41 @@ class TestOrchestratorResumeDuplicatePrevention:
         assert len(pdf.add_page_calls) == 1
         assert pdf.finalize_calls == [(config.title, config.author)]
 
+    def test_resume_at_true_end_of_book_does_not_readd_colophon(self) -> None:
+        """Regression: if the crash happened right at the genuine end of the
+        book (the last committed page, the colophon, is still on screen and
+        turn_page() is a no-op because there is nowhere further to turn),
+        the one-shot resume-dedup skip must not let the *next* identical
+        frame slip through as a "new" page. Before the fix, the dedup branch
+        cleared prev_sha but never set prev_settled, so the following
+        identical frame matched neither the (now-cleared) resume check nor
+        the (still-None) same-page check, and was wrongly re-added via
+        add_page(). The fix threads the resumed frame into prev_settled so
+        subsequent repeats are caught by the ordinary same-page/end-of-book
+        detection instead -- which also means the genuine colophon on disk
+        (page 3) is what gets dropped by the natural-end-of-book cleanup,
+        not a wrongly-appended duplicate."""
+        colophon = _solid((99, 99, 99))
+        capturer = SequenceCapturer([colophon] * 8)
+        checkpoint = SpyCheckpoint(
+            initial_pages_done=3, initial_sha=Orchestrator._sha_of(colophon)
+        )
+        pdf = SpyPdf(initial_page_count=3)
+        orchestrator = _make_orchestrator(
+            capturer, pdf=pdf, checkpoint=checkpoint, max_stabilize_polls=1
+        )
+        config = _make_config(stop_after=2, max_pages=999)
+
+        orchestrator.run(config)
+
+        # The colophon must never be re-added as a "new" page.
+        assert pdf.add_page_calls == []
+        # Natural end-of-book was reached, so the genuine on-disk colophon
+        # (page 3) is dropped, leaving 2 pages.
+        assert pdf.drop_last_page_calls == 1
+        assert pdf.page_count() == 2
+        assert pdf.finalize_calls != []
+
 
 class TestOrchestratorTwoStageRevalidation:
     """After detecting stability, re-check with one more capture to guard
