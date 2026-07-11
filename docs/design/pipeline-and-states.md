@@ -1,7 +1,7 @@
 # 詳細設計: パイプライン・状態遷移・終端判定
 
 - 対象読者: 開発者・AI エージェント
-- 最終更新日: 2026-07-07
+- 最終更新日: 2026-07-12
 - 関連: `architecture.md` / `modules.md` / `../tech/data-contracts.md`
 
 ## 1. 処理シーケンス（1 冊の run）
@@ -183,7 +183,7 @@ flowchart TD
 
 | 事象 | 対応 |
 |------|------|
-| Kindle 前面喪失 | フレーム破棄→一時停止・警告→自動復帰（最大 3 試行）→受動ポーリング（2 秒間隔、activate 呼ばない）→復帰検出で activate + park_cursor して再開。タイムアウト超過で中止（**実装済み**、ADR-008 参照） |
+| Kindle 前面喪失 | フレーム破棄→一時停止・警告→自動復帰（最大 3 試行）→受動ポーリング（2 秒間隔、activate 呼ばない）→復帰検出で activate + park_cursor して再開。タイムアウト超過で中止（**実装済み**、ADR-008 参照）。前面判定・復帰の OS 境界は macOS が `NSWorkspace`（判定）/`osascript`（activate）、Windows が `GetForegroundWindow`（判定）/`SetForegroundWindow`+ALT タップ（`SendInput`、activate）（ADR-010） |
 | 想定外ダイアログ | 一時停止・警告（**未実装・将来拡張**） |
 | キャプチャ失敗（権限等） | 明示エラーで停止。運用手順で権限付与を案内 |
 | OCR 失敗語 | 当該語スキップ、ページ処理は継続（画像は残るため検索性のみ劣化） |

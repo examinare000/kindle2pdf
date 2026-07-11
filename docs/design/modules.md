@@ -1,7 +1,7 @@
 # 詳細設計: モジュール
 
 - 対象読者: 開発者・AI エージェント
-- 最終更新日: 2026-07-07
+- 最終更新日: 2026-07-12
 - 関連: `architecture.md` / `pipeline-and-states.md` / `../tech/data-contracts.md`
 
 各モジュールを「責務 / インターフェース契約 / 依存 / エラー処理 / テスト観点」で示す。
@@ -38,9 +38,17 @@
 - **契約**: 抽象 `recognize(image, mode) -> OcrResult`。`FakeOcrEngine(result)` は与えた結果を返す。
 - **テスト観点**: 抽象は直接インスタンス化不可、Fake の返却。
 
+## ocr/reading_order（sort_reading_order）
+- **責務**: OCR 結果を読み順（水平=上→下・左→右／垂直=右列→左列・列内上→下）へ整列する、OS に依存しない純粋関数。`ocr/apple_vision.py` から抽出し、winocr/yomitoku（`ocr/windows_ocr.py`）とも共有する。
+- **契約**: `sort_reading_order(words: list[OcrWord], mode: PageMode) -> list[OcrWord]`。
+- **設計**: 縦書きの列判定は「アンカー方式」（列の先頭語の x 座標を基準に許容差 `_COLUMN_TOLERANCE_PX=30px` 以内をグルーピング）。移動平均方式だと連鎖的な誤結合が起きるため不採用（詳細はコード内コメント参照）。
+- **依存**: `models`（`OcrWord` / `PageMode`）のみ。
+- **テスト観点**: 空リスト、水平ソート、垂直の列順序・列内順序、許容差境界（ちょうど 30px・31px 以上）でのグルーピング境界値。
+
 ## ocr/apple_vision（AppleVisionEngine）
 - **責務**: `ocrmac` の適切なバックエンド選択（`mode` 依存）と適合。既定言語は日本語優先。**認識結果を読み順にソートしてから返す**。
-- **契約**: `recognize(image, mode) -> OcrResult`。純粋関数 `_recognize_raw(image, languages, mode) -> list[...]` で backend dispatch。純粋関数 `normalized_to_rect(bbox, img_w, img_h) -> Rect`（正規化・左下原点 → px 左上原点）。純粋関数 `sort_reading_order(words, mode) -> list[OcrWord]`。
+- **注記**: `sort_reading_order`（およびその許容差定数 `_COLUMN_TOLERANCE_PX`）は `ocr/reading_order.py` へ移設済み。本モジュールは re-export のみを保持し、既存の `from kindle2pdf.ocr.apple_vision import sort_reading_order` は変わらず動作する（Windows 版 `ocr/windows_ocr.py` とも共有）。
+- **契約**: `recognize(image, mode) -> OcrResult`。純粋関数 `_recognize_raw(image, languages, mode) -> list[...]` で backend dispatch。純粋関数 `normalized_to_rect(bbox, img_w, img_h) -> Rect`（正規化・左下原点 → px 左上原点）。純粋関数 `sort_reading_order(words, mode) -> list[OcrWord]`（`ocr/reading_order` から re-export）。
 - **設計**:
   - `_recognize_raw` で `mode` に応じて backend を選択:
     - **VERTICAL** (`mode == PageMode.VERTICAL`): `ocrmac.OCR(image, framework="livetext", language_preference=languages, unit="line").recognize()`。LiveText は各縦列を 1 行として認識。**macOS Sonoma 以降必須**（ocrmac がそれ以前で ImportError）。
@@ -51,6 +59,21 @@
   - 座標変換・ソートは純粋関数として単体テスト、実 OCR は手動 E2E。
 - **エラー処理**: VERTICAL で ocrmac ImportError（pre-Sonoma）は例外伝播（silent fallback で空 PDF になることを避ける）。OCR 失敗語はスキップまたは低信頼度として扱い、ページ処理は継続。
 - **テスト観点**: backend 選択の正確性（VERTICAL→LiveText / HORIZONTAL→Vision）、`normalized_to_rect` の Y 反転・スケール（既知入力→期待 Rect）、`sort_reading_order` が縦書きで右列→左列・列内上→下に整列（AI 連携時の全文品質を担保）。
+
+## ocr/windows_ocr（WindowsOcrEngine、外部境界）
+- **責務**: Windows での OCR。winocr（Windows.Media.Ocr、横書き）と yomitoku（縦書き、任意 extra）を `mode` に応じて振り分け、`ocr/apple_vision` の Vision/LiveText 分割（ADR-001/006）と対応する構造を提供する（ADR-011）。
+- **契約**: `WindowsOcrEngine.recognize(image, mode) -> OcrResult`（`ocr/reading_order.sort_reading_order` を通してから返す）。純粋関数 `winocr_lines_to_words(raw) -> list[OcrWord]`（confidence 常に 1.0 — Windows.Media.Ocr が単語別信頼度を公開しないため）。純粋関数 `yomitoku_items_to_words(items) -> list[OcrWord]`（quad → 軸平行 Rect へ min/max 変換、confidence=`rec_score`、幅/高さは `normalized_to_rect` と同じく最小 1px にクランプ）。glue `_recognize_winocr_raw(image, language) -> list[(text, (x,y,w,h))]`（winocr 遅延 import。言語パック未導入時の `AssertionError` を、実際にリクエストした言語向けの `Add-WindowsCapability` ガイダンス付き `RuntimeError` へ変換）。glue `_recognize_yomitoku_raw(image) -> list[(content, quad, rec_score)]`（yomitoku 遅延 import、未導入は `uv sync --extra vertical-win` 案内の `RuntimeError`。PIL→BGR ndarray 変換後 `OCR(device="cpu")` へ渡す。解析器インスタンスはモジュールキャッシュ — モデルロードが高コストなため）。
+- **設計**:
+  - winocr==0.0.15 の `recognize_pil_sync(img, lang)` は "picklified" なネスト辞書
+    （`{"lines": [{"words": [{"text", "bounding_rect": {"x","y","width","height"}}]}]}`）を返す
+    （実機で確認済み）。座標はすでに px・左上原点で、Y 反転は不要（Vision の正規化・左下原点とは異なる）。
+  - yomitoku（未インストール環境のため GitHub 上のソースを読んで確認、実行しての確認はしていない）:
+    `OCR(device=...)` の**既定値は `"cuda"`** なので、CPU 専用の本デプロイでは `device="cpu"` を明示。
+    `analyzer(bgr_ndarray) -> (OCRSchema, vis)`、`OCRSchema.words: list[WordPrediction]` で
+    各 `WordPrediction` は `.points`（quad）/ `.content` / `.rec_score` を持つ。
+- **依存**: `winocr`（win32 限定、必須）・`yomitoku`（win32 限定、`vertical-win` extra、任意）・`ocr/reading_order`・`ocr/base`。
+- **エラー処理**: 言語パック未導入 → `RuntimeError`（正しい言語向けの `Add-WindowsCapability` 案内）。yomitoku 未インストール → `RuntimeError`（`uv sync --extra vertical-win` 案内）。
+- **テスト観点**: 両純粋関数の値ベース変換（confidence 固定・quad→Rect・1px クランプ）、`_recognize_winocr_raw`/`_recognize_yomitoku_raw` のフェイクモジュール注入による API 形状確認（winocr の picklified 辞書形状・yomitoku の `device="cpu"` 明示・解析器キャッシュ・PIL→BGR 変換）、`WindowsOcrEngine.recognize` の mode 別振り分け（VERTICAL で winocr 未使用・HORIZONTAL で yomitoku 未使用）と読み順ソート適用。実認識精度・縦書き列順序の実機検証は未実施（実機検証対象）。
 
 ## pdf_writer
 - **責務**: ページごとに画像を表示層、OCR テキストを不可視層に重ねて追記し、メタデータを付けて保存。**px→pt 変換とページ pt サイズの決定**を担う。mode 依存のテキスト配置（縦書き対応）も実装。
@@ -99,9 +122,23 @@
 - **エラー処理**: resolve_display が region を含むディスプレイを見つけられない → ValueError。capture_display_rect で CGImage=None または bitmap 形式エラー → RuntimeError。権限未許可 → RuntimeError（prefile で明示化）。
 - **テスト観点**: resolve_display の座標変換と境界外検出、bgra_bytes_to_rgb_image の BGRA→RGB 変換と行パディング、list_displays の Fake、capture_display_rect の bitmap 形式検証と CGImage=None エラー。実キャプチャ（権限・Retina での px≠pt・マルチディスプレイ）は手動 E2E。
 
+## screen_capturer_win（WindowsScreenCapturer、外部境界）
+- **責務**: Windows での画面キャプチャ（mss ベース）。`screen_capturer.py`（macOS 版）と役割は同じだが、両 OS の入力形状が異なるため共有抽象化はせず、意図的に近い構造の独立実装とする（ADR-010）: Windows は仮想スクリーン 1 つの矩形境界を扱えばよく、mss の `ScreenShot.bgra` は常にタイトパック（行パディングなし、実測確認済み: 幅 7px でも `len(bgra) == 7*3*4`）である一方、macOS は複数 `CGDisplay` 座標系・行パディングがありうる。
+- **契約**: `WindowsScreenCapturer.capture(region: ScreenRegion) -> Image`。純粋関数 `bgra_bytes_to_rgb_image(raw, width, height) -> Image`（stride 引数なし、常に `width*4`）。純粋関数 `validate_region_in_bounds(region, virtual_bounds) -> None`（範囲外は `ValueError`、再キャリブレーション案内）。glue `virtual_screen_bounds() -> (x,y,w,h)`（`GetSystemMetrics` の `SM_XVIRTUALSCREEN` 等 4 種）。glue `grab_region(region) -> (raw_bgra, width, height)`（mss 遅延 import、モジュールキャッシュされた `mss.MSS()` インスタンスを再利用 — インスタンス生成コストが高いため）。
+- **エラー処理**: 領域が仮想スクリーン境界外 → `ValueError`。mss の `ScreenShotError`・要求サイズ不一致 → `RuntimeError`。
+- **テスト観点**: BGRA→RGB 変換、境界判定（負座標の仮想スクリーン原点を含む）、`virtual_screen_bounds` の `GetSystemMetrics` 呼び出し（monkeypatch）、`grab_region` のフェイク mss モジュール注入によるインスタンスキャッシュ・エラー変換確認。実キャプチャ・DPI スケーリング環境での座標一致は手動 E2E。
+- **macOS との違い**: 権限プリフライト不要（TCC 相当の画面収録許可が Windows には存在しないため）。
+
+## window_utils（clean_window_title / derive_park_point）
+- **責務**: mac/win 両方の WindowController 実装が共有する、OS に依存しない純粋関数。`window_controller.py` から抽出。
+- **契約**: `clean_window_title(raw: str | None, suffixes: Sequence[str] = (" - Kindle",)) -> str`（先頭一致する最初の suffix を除去。既定値では mac の旧来動作と完全互換）。`derive_park_point(region: ScreenRegion, window_frame: tuple | None) -> tuple[float, float]`。
+- **依存**: `models`（`ScreenRegion`）のみ。
+- **テスト観点**: 複数 suffix 候補での先頭一致優先、非一致時の素通し、`None`/空文字の安全な扱い、`derive_park_point` の window_frame 有無での分岐・負の座標の非クランプ。
+
 ## window_controller（外部境界）
 - **責務**: Kindle の前面化、ウィンドウタイトル取得、ページ送り（キー送出/クリック、綴じ方向対応）、フォーカス判定・復帰、カーソル退避。
-- **契約**: `activate()` / `get_window_title() -> str | None` / `turn_page(method, direction, mode, click_point)` / `is_frontmost() -> bool` / `ensure_frontmost() -> bool` / `get_window_frame() -> (x,y,w,h)|None` / `park_cursor(region)` / 純粋関数 `key_code_for(direction, mode) -> int` / 純粋関数 `clean_window_title(raw) -> str` / 純粋関数 `parse_window_frame(pos_raw, size_raw) -> frame|None` / 純粋関数 `derive_park_point(region, frame) -> (x,y)` / glue 関数 `frontmost_app_name() -> str|None` / glue 関数 `post_mouse_move(x, y) -> None`。
+- **注記**: `clean_window_title` と `derive_park_point` は `window_utils.py` へ移設済み。本モジュールは re-export のみを保持し、既存の import は変わらず動作する（Windows 版 `window_controller_win.py` とも共有）。
+- **契約**: `activate()` / `get_window_title() -> str | None` / `turn_page(method, direction, mode, click_point)` / `is_frontmost() -> bool` / `ensure_frontmost() -> bool` / `get_window_frame() -> (x,y,w,h)|None` / `park_cursor(region)` / 純粋関数 `key_code_for(direction, mode) -> int` / 純粋関数 `clean_window_title(raw) -> str`（`window_utils` から re-export） / 純粋関数 `parse_window_frame(pos_raw, size_raw) -> frame|None` / 純粋関数 `derive_park_point(region, frame) -> (x,y)`（`window_utils` から re-export） / glue 関数 `frontmost_app_name() -> str|None` / glue 関数 `post_mouse_move(x, y) -> None`。
 - **設計**:
   - `is_frontmost()`: `frontmost_app_name() == self.process_name`（AppKit NSWorkspace、約 0.01ms）で前面判定。System Events osascript（約 500-600ms）は不採用。
   - `ensure_frontmost() -> bool`: 判定→activate→0.5s 待機→再判定を最大 3 試行。成功時 True、失敗時 False 返却。
@@ -116,6 +153,16 @@
   - `parse_window_frame()` / `derive_park_point()` は pure：値ベースで単体テスト可。
 - **エラー処理**: CLICK で `click_point` 未指定は `ValueError`。外部ツール失敗は例外。
 - **テスト観点**: mode 別キーコード対応（HORIZONTAL/VERTICAL 両方）、method 分岐（osascript/cliclick）と引数、click_point 欠如エラー、`clean_window_title` の整形、`is_frontmost()` の前面判定、`parse_window_frame` の座標解析、`derive_park_point` の右上外側導出、glue 関数の monkeypatch テスト。実操作・実タイトル取得は手動 E2E。
+
+## window_controller_win（WindowsWindowController、外部境界）
+- **責務**: Windows での Kindle ウィンドウ制御（ctypes ベース）。`window_controller.py`（macOS 版）と同じ公開面（`activate`/`is_frontmost`/`ensure_frontmost`/`get_window_frame`/`get_window_title`/`park_cursor`/`turn_page`）を提供し、Orchestrator からは両 OS 実装を区別なく扱える（ADR-010）。
+- **契約**: 純粋関数 `key_codes_for(direction, mode) -> (vk, scan)`（mac の `_KEY_CODES` と同じ綴じ方向ロジックを踏襲するが実機未検証）。純粋関数 `matches_kindle_process(image_path, exe_names) -> bool`（basename・大小無視比較）。glue: `enumerate_top_level_windows()` / `get_process_image_path(pid)` / `get_foreground_window_pid()` / `get_window_text(hwnd)` / `get_extended_frame(hwnd)`（`DWMWA_EXTENDED_FRAME_BOUNDS`、失敗時 `GetWindowRect` フォールバック） / `is_window_valid(hwnd)` / `bring_to_foreground(hwnd)`（`ShowWindow` + ALT タップ + `SetForegroundWindow`） / `send_key(vk, scan)` / `send_click(x, y)` / `set_cursor_pos(x, y)`。`WindowsWindowController` クラス。
+- **設計**:
+  - `ctypes` の import はモジュールトップ（どの OS でも可能）だが、`ctypes.windll` 参照はすべて関数内に隔離 — `window_controller_win.py` 自体は macOS でも import 可能（純粋関数のテストが全 OS で走る）。
+  - `SendInput` 用の構造体（`RECT`/`KEYBDINPUT`/`MOUSEINPUT`/`INPUT`）はプレーンな `ctypes` 型のみで定義し、`ctypes.wintypes` は使わない（クロスプラットフォーム import 安全性を優先）。
+  - 前面化は Windows の「foreground lock」制限を回避するため、ALT キーの down/up タップを `SendInput` で合成してから `SetForegroundWindow` を呼ぶ（プロセスが直近の入力を生成した扱いになる、広く知られた回避策）。
+- **エラー処理**: `activate()` で Kindle ウィンドウが見つからない → `RuntimeError`。`turn_page(CLICK, ...)` で `click_point` 未指定 → `ValueError`。
+- **テスト観点**: キーコード対応表（mac 版とのペアリティ確認含む）、プロセス名一致判定、全 glue 関数を monkeypatch した状態での `activate`/`is_frontmost`/`ensure_frontmost`/`get_window_frame`/`get_window_title`/`park_cursor`/`turn_page` の分岐確認（実際のフォーカス奪取・マウス移動・キー送出は一切発生させない）。実機でのウィンドウタイトル書式・プロセス exe 名・矢印キーでの実送り・フォーカス復帰は実機検証対象。
 
 ## calibrator
 - **責務**: `ScreenRegion` の妥当性検証後に ConfigStore へ保存。
@@ -155,6 +202,13 @@
 - **完了時のクリア**: `finalize` 成功後に `checkpoint.clear()` を呼び、同一出力先・同一書名の次回実行が前回の再開状態を引き継がないようにする。
 - **依存が満たすメソッド契約**: `capturer.capture(region)` / `detector.is_same_page(a,b)`・`is_stable(frames)` / `ocr.recognize(img,mode)` / `optimizer.to_bytes(img,cfg)` / `pdf.add_page(bytes,page_pt,result,ocr_px)`・`page_count()`・`finalize(title,author)` / `window.turn_page(method,direction,mode,click_point)` / `window.is_frontmost()`・`ensure_frontmost()`・`park_cursor(region)` / `checkpoint.record(n,path,sha)`・`mark_in_flight(sha)`・`pages_done()`・`last_page_sha()`・`in_flight_sha()`。
 - **テスト観点**: N ユニークページ後に stop_after 連続一致で終端し finalize、終端が来なくても max_pages で停止、重複ページ非追記、0 ページでエラー、再開時に page_count と pages_done 不一致を検出、累積 max_pages が再開を跨いで有効、mark_in_flight/in_flight_sha/record による turn 後クラッシュ検出とリカバリ（prev_sha スキップ分岐）、毎フレーム is_frontmost で False フレーム破棄、_recover_focus の自動復帰＋受動ポーリング＋タイムアウト、same_streak==1 の one-shot recovery。
+
+## platform_factory
+- **責務**: 実行時の `sys.platform` 判定により、画面キャプチャ・ウィンドウ制御・OCR エンジンの具象実装を選択する（ADR-010）。CLI 起動時の DPI awareness 初期化（Windows のみ）も担う。
+- **契約**: `default_ocr_engine_name() -> str`（darwin→"apple" / win32→"windows"、他は `RuntimeError`）。`create_capturer()`（darwin→`ScreenCapturer` / win32→`WindowsScreenCapturer`）。`create_window_controller()`（darwin→`WindowController` / win32→`WindowsWindowController`）。`create_ocr_engine(name, mode) -> OcrEngine`（"apple" は darwin のみ・"windows" は win32 のみ。win32 + VERTICAL は yomitoku の `importlib.util.find_spec` プリフライトを行い、未導入なら `ValueError`）。`bootstrap_platform() -> None`（win32 で Per-Monitor-V2 DPI awareness 設定、darwin は no-op）。
+- **設計**: プラットフォーム固有 import（Quartz/AppKit の mac クラス、`ctypes.windll` の win32 グルー）はすべて関数内で遅延実行し、モジュール自体はどの OS でも import 可能に保つ。DPI awareness 設定は「純粋な分岐判断」（`bootstrap_platform` / `_set_per_monitor_v2_dpi_awareness` の try→fallback→swallow ロジック）と「ctypes グルー」（`_set_process_dpi_awareness_context` / `_set_process_dpi_awareness`）を分離。
+- **エラー処理**: 未対応プラットフォームは `RuntimeError`。OCR 名とプラットフォームの不一致・不明な OCR 名・yomitoku 未導入は `ValueError`（それぞれ対処法を案内するメッセージ）。
+- **テスト観点**: `sys.platform` を monkeypatch した分岐ロジック（全 OS で実行可能）。darwin 側の実クラス取得は `sys.modules` へのフェイクモジュール注入（AppKit/Quartz の実 import を要求する構成要素の代わり）で確認。win32 側の実クラス取得は実際に import/構築（コンストラクタが Win32 API に触れないため）。DPI awareness の try/fallback/swallow ロジックは glue 関数を monkeypatch して確認。
 
 ## cli
 - **責務**: `calibrate`（領域保存）・`run`（設定組み立て → 具象を結線して Orchestrator 起動）。出力 PDF（`<output_dir>/<title>.pdf`）とチェックポイント（`<output_dir>/.<title>.checkpoint.json`、書名スコープ）のパス決定も担う。
