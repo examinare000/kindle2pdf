@@ -59,11 +59,17 @@ class TestCreateCapturer:
         assert isinstance(capturer, FakeScreenCapturer)
         assert created == [capturer]
 
-    def test_win32_raises_not_implemented(self, monkeypatch):
-        """Windows capture (mss-backed) is not implemented until a later stage."""
+    def test_win32_returns_windows_screen_capturer_instance(self, monkeypatch):
+        """WindowsScreenCapturer's constructor touches no Win32-only API (mss
+        is imported lazily inside grab_region()), so this exercises the real
+        import/instantiation, not a fake."""
         monkeypatch.setattr(platform_factory.sys, "platform", "win32")
-        with pytest.raises(NotImplementedError):
-            platform_factory.create_capturer()
+
+        from kindle2pdf.screen_capturer_win import WindowsScreenCapturer
+
+        capturer = platform_factory.create_capturer()
+
+        assert isinstance(capturer, WindowsScreenCapturer)
 
     def test_unsupported_platform_raises_runtime_error(self, monkeypatch):
         monkeypatch.setattr(platform_factory.sys, "platform", "linux")

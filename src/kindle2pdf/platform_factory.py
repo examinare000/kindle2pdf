@@ -51,20 +51,20 @@ def create_capturer():
     """Create the screen capturer implementation for the running platform.
 
     Returns:
-        A ScreenCapturer (macOS, Quartz-backed) instance.
+        A ScreenCapturer (macOS, Quartz-backed) or WindowsScreenCapturer
+        (win32, mss-backed) instance.
 
     Raises:
-        NotImplementedError: On win32 (mss-backed capturer not implemented yet).
-        RuntimeError: On any other platform.
+        RuntimeError: On any platform other than darwin/win32.
     """
     if sys.platform == "darwin":
         from kindle2pdf.screen_capturer import ScreenCapturer
 
         return ScreenCapturer()
     if sys.platform == "win32":
-        raise NotImplementedError(
-            "Windows 版のキャプチャ実装（mss ベース）は未実装です。"
-        )
+        from kindle2pdf.screen_capturer_win import WindowsScreenCapturer
+
+        return WindowsScreenCapturer()
     raise RuntimeError(f"サポートされていないプラットフォームです: {sys.platform}")
 
 
