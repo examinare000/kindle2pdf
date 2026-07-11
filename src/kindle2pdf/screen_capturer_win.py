@@ -101,19 +101,28 @@ def validate_region_in_bounds(
 def virtual_screen_bounds() -> tuple[int, int, int, int]:
     """Get the virtual screen's bounding box (x, y, width, height), in physical px.
 
-    Thin glue over `GetSystemMetrics`, isolated so tests can monkeypatch it
-    without touching the real Win32 API.
-
     Returns:
         (x, y, width, height) of the virtual screen (the union of all
         monitors). x/y may be negative.
     """
-    get_system_metrics = ctypes.windll.user32.GetSystemMetrics
-    x = get_system_metrics(_SM_XVIRTUALSCREEN)
-    y = get_system_metrics(_SM_YVIRTUALSCREEN)
-    width = get_system_metrics(_SM_CXVIRTUALSCREEN)
-    height = get_system_metrics(_SM_CYVIRTUALSCREEN)
+    x = _get_system_metric(_SM_XVIRTUALSCREEN)
+    y = _get_system_metric(_SM_YVIRTUALSCREEN)
+    width = _get_system_metric(_SM_CXVIRTUALSCREEN)
+    height = _get_system_metric(_SM_CYVIRTUALSCREEN)
     return (x, y, width, height)
+
+
+def _get_system_metric(index: int) -> int:
+    """Thin glue over `GetSystemMetrics`.
+
+    Isolated as its own module-level function (the same pattern
+    platform_factory.py uses for its DPI-awareness ctypes calls) so tests
+    can monkeypatch this plain module attribute directly, instead of
+    reaching into `ctypes.windll.user32` -- which does not exist on
+    non-Windows platforms and would break this module's "importable and
+    testable on any OS" guarantee if touched from a test.
+    """
+    return ctypes.windll.user32.GetSystemMetrics(index)
 
 
 def grab_region(region: ScreenRegion) -> tuple[bytes, int, int]:

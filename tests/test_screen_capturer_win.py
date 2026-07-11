@@ -111,18 +111,22 @@ class TestVirtualScreenBounds:
 
     def test_queries_the_four_virtual_screen_metrics(self, monkeypatch):
         """Queries SM_XVIRTUALSCREEN=76, SM_YVIRTUALSCREEN=77,
-        SM_CXVIRTUALSCREEN=78, SM_CYVIRTUALSCREEN=79 and assembles the tuple."""
+        SM_CXVIRTUALSCREEN=78, SM_CYVIRTUALSCREEN=79 and assembles the tuple.
+
+        Monkeypatches the module-level `_get_system_metric` glue function
+        (not `ctypes.windll.user32.GetSystemMetrics` directly): `ctypes.windll`
+        does not exist on non-Windows platforms, so touching it from a test
+        would break this test module's "runs on any OS" guarantee.
+        """
         values = {76: -100, 77: -50, 78: 3440, 79: 1440}
         calls = []
 
-        def fake_get_system_metrics(index):
+        def fake_get_system_metric(index):
             calls.append(index)
             return values[index]
 
         monkeypatch.setattr(
-            screen_capturer_win.ctypes.windll.user32,
-            "GetSystemMetrics",
-            fake_get_system_metrics,
+            screen_capturer_win, "_get_system_metric", fake_get_system_metric
         )
 
         result = screen_capturer_win.virtual_screen_bounds()
