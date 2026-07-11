@@ -25,12 +25,21 @@ from kindle2pdf.models import (
     TurnDirection,
     TurnMethod,
 )
-from kindle2pdf.ocr.apple_vision import AppleVisionEngine
 from kindle2pdf.orchestrator import Orchestrator
 from kindle2pdf.page_detector import PageDetector
 from kindle2pdf.pdf_writer import PdfWriter, compact_pdf
-from kindle2pdf.screen_capturer import ScreenCapturer
-from kindle2pdf.window_controller import WindowController
+
+# Platform-specific collaborators (screen capture, window control, OCR
+# engine) are never imported/instantiated directly here; platform_factory
+# dispatches to the concrete darwin/win32 implementation at call time, so
+# this module itself stays importable (and testable) on any OS.
+from kindle2pdf.platform_factory import (
+    bootstrap_platform,
+    create_capturer,
+    create_ocr_engine,
+    create_window_controller,
+    default_ocr_engine_name,
+)
 
 # Default calibration config location. A plain module-level Path
 # construction has no filesystem side effects, so this is safe at import
@@ -121,9 +130,24 @@ def sanitize_filename(name: str) -> str:
     return sanitized if sanitized else "book"
 
 
+def _default_ocr_choice() -> str:
+    """Resolve --ocr's default lazily, via a fresh module-global lookup.
+
+    A bare `default=default_ocr_engine_name` would bind the click.Option to
+    the imported function object itself, permanently bypassing any later
+    `monkeypatch.setattr("kindle2pdf.cli.default_ocr_engine_name", ...)`:
+    rebinding a module attribute name does not affect an object reference
+    Click already captured. Wrapping the call in a plain function forces
+    Python to re-resolve the name from this module's globals every time
+    Click calls this default, which is what lets tests patch it.
+    """
+    return default_ocr_engine_name()
+
+
 @click.group()
 def cli() -> None:
-    """kindle2pdf: capture Kindle for Mac pages into a searchable PDF."""
+    """kindle2pdf: capture Kindle for Mac / Kindle for PC pages into a searchable PDF."""
+    bootstrap_platform()
 
 
 @cli.command()
@@ -217,7 +241,15 @@ def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
     show_default=True,
     help="ページ差分判定のしきい値（0.0-1.0、タイル最大差分比率）。",
 )
-@click.option("--ocr", default="apple", show_default=True, help="使用するOCRエンジン。")
+@click.option(
+    "--ocr",
+    type=click.Choice(["apple", "windows"]),
+    default=_default_ocr_choice,
+    help=(
+        "使用するOCRエンジン（apple=macOS Vision/LiveText、windows=winocr/yomitoku）。"
+        "既定値はOSにより自動選択（macOS→apple / Windows→windows）。"
+    ),
+)
 @click.option(
     "--optimize/--no-optimize",
     default=True,
@@ -299,7 +331,7 @@ def run(
             "--turn click を指定する場合は --click-point が必須です。"
         )
 
-    window = WindowController()
+    window = create_window_controller()
 
     resolved_title = title
     if resolved_title is None:
@@ -336,16 +368,28 @@ def run(
     output_dir_path = Path(output_dir)
     output_pdf = output_dir_path / f"{sanitized_title}.pdf"
 
-    window.activate()
+    # Build the OCR engine before touching the window (activate()), so an
+    # unsupported --ocr/platform combination (e.g. --ocr apple on Windows)
+    # fails fast with a clean error instead of after already stealing focus.
+    try:
+        ocr_engine = create_ocr_engine(ocr, PageMode(mode))
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
+
+    try:
+        window.activate()
+    except (RuntimeError, subprocess.CalledProcessError) as e:
+        raise click.ClickException(
+            f"Kindleウィンドウのアクティブ化に失敗しました: {e}"
+        ) from e
 
     pdf_writer = PdfWriter(output_pdf, resume=output_pdf.exists())
     # Checkpoint is scoped by title (like the output PDF) so that processing a
     # second book into the same --output-dir does not inherit the first book's
     # resume state.
     checkpoint = Checkpoint(output_dir_path / f".{sanitized_title}.checkpoint.json")
-    capturer = ScreenCapturer()
+    capturer = create_capturer()
     detector = PageDetector(threshold=diff_threshold)
-    ocr_engine = AppleVisionEngine()
     optimizer = ImageOptimizer()
 
     orchestrator = Orchestrator(

@@ -2,9 +2,8 @@
 
 Pure helpers (parse_region, parse_click_point, sanitize_filename) are tested
 directly. Command wiring is tested via click.testing.CliRunner, with all
-OS-touching collaborators (WindowController, PdfWriter, ScreenCapturer,
-AppleVisionEngine, Orchestrator, ...) patched out so no real capture/OCR/PDF
-generation ever runs.
+OS-touching collaborators (the platform_factory dispatch functions, PdfWriter,
+Orchestrator, ...) patched out so no real capture/OCR/PDF generation ever runs.
 """
 
 import io
@@ -367,21 +366,123 @@ class TestRunCommandValidation:
 
         assert result.exit_code != 0
 
+    def test_ocr_invalid_choice_rejected(self, tmp_path):
+        """--ocr is restricted to the click.Choice(["apple", "windows"]) set."""
+        config_path = tmp_path / "calibration.json"
+        runner = CliRunner()
+
+        result = runner.invoke(
+            cli,
+            [
+                "run",
+                "--mode",
+                "vertical",
+                "--ocr",
+                "bogus",
+                "--config",
+                str(config_path),
+            ],
+        )
+
+        assert result.exit_code != 0
+
+
+# ---- --ocr platform dispatch / default -------------------------------------
+
+
+class TestRunCommandOcrPlatformDispatch:
+    """--ocr's platform-dependent default and the create_ocr_engine ValueError
+    guidance surfacing as a clean CLI error (no raw traceback)."""
+
+    def test_default_ocr_uses_default_ocr_engine_name(self, tmp_path):
+        """With --ocr omitted, the default comes from default_ocr_engine_name(),
+        looked up fresh (not captured at import time) so tests can patch it."""
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        try:
+            with patch("kindle2pdf.cli.default_ocr_engine_name", return_value="windows"):
+                runner = CliRunner()
+                result = runner.invoke(
+                    cli,
+                    [
+                        "run",
+                        "--mode",
+                        "vertical",
+                        "--output-dir",
+                        str(output_dir),
+                        "--config",
+                        str(config_path),
+                    ],
+                )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code == 0, result.output
+        run_config = mocks["orchestrator"].return_value.run.call_args[0][0]
+        assert run_config.ocr == "windows"
+
+    def test_apple_ocr_on_win32_raises_clean_error(self, tmp_path, monkeypatch):
+        """create_ocr_engine's platform-guidance ValueError ("apple" requested
+        on win32) must surface as a clean click.ClickException, not a raw
+        traceback, and must be raised before window.activate() (fail fast)."""
+        from kindle2pdf import platform_factory
+
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+        fake_window = type(
+            "FakeWindow", (), {"get_window_title": lambda self: "本", "activate": lambda self: None}
+        )()
+        monkeypatch.setattr("kindle2pdf.cli.create_window_controller", lambda: fake_window)
+
+        runner = CliRunner()
+        result = runner.invoke(
+            cli,
+            [
+                "run",
+                "--mode",
+                "vertical",
+                "--ocr",
+                "apple",
+                "--output-dir",
+                str(output_dir),
+                "--config",
+                str(config_path),
+            ],
+        )
+
+        assert result.exit_code != 0
+        assert "Traceback" not in result.output
+        assert "ValueError" not in result.output
+        assert "windows" in result.output
+
 
 def _patch_run_collaborators():
     """Patch every OS/OCR/PDF-touching collaborator that cli.run() wires up.
 
     Returns the patch objects as a dict of context managers keyed by name so
-    tests can start them together and inspect the mocks afterward.
+    tests can start them together and inspect the mocks afterward. window,
+    capturer, and ocr patch the platform_factory dispatch *functions* (not
+    concrete classes) as imported into cli's namespace, since cli.py builds
+    them via create_window_controller()/create_capturer()/create_ocr_engine()
+    rather than instantiating WindowController/ScreenCapturer/AppleVisionEngine
+    directly.
     """
     return {
         "orchestrator": patch("kindle2pdf.cli.Orchestrator"),
-        "window": patch("kindle2pdf.cli.WindowController"),
+        "window": patch("kindle2pdf.cli.create_window_controller"),
         "pdf": patch("kindle2pdf.cli.PdfWriter"),
         "checkpoint": patch("kindle2pdf.cli.Checkpoint"),
-        "capturer": patch("kindle2pdf.cli.ScreenCapturer"),
+        "capturer": patch("kindle2pdf.cli.create_capturer"),
         "detector": patch("kindle2pdf.cli.PageDetector"),
-        "ocr": patch("kindle2pdf.cli.AppleVisionEngine"),
+        "ocr": patch("kindle2pdf.cli.create_ocr_engine"),
         "optimizer": patch("kindle2pdf.cli.ImageOptimizer"),
     }
 
@@ -633,7 +734,7 @@ class TestRunCommandWiring:
                     "--diff-threshold",
                     "0.1",
                     "--ocr",
-                    "custom",
+                    "windows",
                     "--output-dir",
                     str(output_dir),
                     "--config",
@@ -651,7 +752,7 @@ class TestRunCommandWiring:
         assert run_config.max_pages == 50
         assert run_config.stop_after == 3
         assert run_config.diff_threshold == 0.1
-        assert run_config.ocr == "custom"
+        assert run_config.ocr == "windows"
 
         # Verify PageDetector was initialized with the custom threshold
         mocks["detector"].assert_called_once_with(threshold=0.1)

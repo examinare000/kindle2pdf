@@ -1,0 +1,248 @@
+"""Tests for platform_factory: darwin/win32 dispatch for capture, window
+control, OCR engine selection, and DPI-awareness bootstrap.
+
+platform_factory.py imports platform-specific modules only inside function
+bodies (never at module top), so this module is importable on any OS and
+its dispatch *logic* can be exercised here via `monkeypatch.setattr(sys,
+"platform", ...)`, without requiring the real macOS (Quartz/AppKit) or
+Windows (ctypes.windll) APIs to be present. Where a branch would need a
+real platform-only module import (e.g. window_controller.py's top-level
+AppKit import), a fake module is injected into sys.modules instead, mirroring
+the ocrmac-faking technique used in tests/test_apple_vision.py.
+"""
+
+import sys
+import types
+
+import pytest
+
+from kindle2pdf import platform_factory
+from kindle2pdf.models import PageMode
+
+
+class TestDefaultOcrEngineName:
+    """default_ocr_engine_name() picks the engine matching the OS."""
+
+    def test_darwin_returns_apple(self, monkeypatch):
+        monkeypatch.setattr(platform_factory.sys, "platform", "darwin")
+        assert platform_factory.default_ocr_engine_name() == "apple"
+
+    def test_win32_returns_windows(self, monkeypatch):
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+        assert platform_factory.default_ocr_engine_name() == "windows"
+
+    def test_unsupported_platform_raises_runtime_error(self, monkeypatch):
+        monkeypatch.setattr(platform_factory.sys, "platform", "linux")
+        with pytest.raises(RuntimeError):
+            platform_factory.default_ocr_engine_name()
+
+
+class TestCreateCapturer:
+    """create_capturer() dispatches to the platform's ScreenCapturer."""
+
+    def test_darwin_returns_screen_capturer_instance(self, monkeypatch):
+        """A fake kindle2pdf.screen_capturer module (no real Quartz needed)
+        verifies create_capturer() imports and instantiates the right class."""
+        created = []
+
+        class FakeScreenCapturer:
+            def __init__(self):
+                created.append(self)
+
+        fake_module = types.ModuleType("kindle2pdf.screen_capturer")
+        fake_module.ScreenCapturer = FakeScreenCapturer
+        monkeypatch.setitem(sys.modules, "kindle2pdf.screen_capturer", fake_module)
+        monkeypatch.setattr(platform_factory.sys, "platform", "darwin")
+
+        capturer = platform_factory.create_capturer()
+
+        assert isinstance(capturer, FakeScreenCapturer)
+        assert created == [capturer]
+
+    def test_win32_raises_not_implemented(self, monkeypatch):
+        """Windows capture (mss-backed) is not implemented until a later stage."""
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+        with pytest.raises(NotImplementedError):
+            platform_factory.create_capturer()
+
+    def test_unsupported_platform_raises_runtime_error(self, monkeypatch):
+        monkeypatch.setattr(platform_factory.sys, "platform", "linux")
+        with pytest.raises(RuntimeError):
+            platform_factory.create_capturer()
+
+
+class TestCreateWindowController:
+    """create_window_controller() dispatches to the platform's WindowController."""
+
+    def test_darwin_returns_window_controller_instance(self, monkeypatch):
+        """A fake kindle2pdf.window_controller module (no real AppKit needed)
+        verifies create_window_controller() imports and instantiates the right class."""
+        created = []
+
+        class FakeWindowController:
+            def __init__(self):
+                created.append(self)
+
+        fake_module = types.ModuleType("kindle2pdf.window_controller")
+        fake_module.WindowController = FakeWindowController
+        monkeypatch.setitem(sys.modules, "kindle2pdf.window_controller", fake_module)
+        monkeypatch.setattr(platform_factory.sys, "platform", "darwin")
+
+        controller = platform_factory.create_window_controller()
+
+        assert isinstance(controller, FakeWindowController)
+        assert created == [controller]
+
+    def test_win32_raises_not_implemented(self, monkeypatch):
+        """Windows window control (ctypes-backed) is not implemented until a later stage."""
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+        with pytest.raises(NotImplementedError):
+            platform_factory.create_window_controller()
+
+    def test_unsupported_platform_raises_runtime_error(self, monkeypatch):
+        monkeypatch.setattr(platform_factory.sys, "platform", "linux")
+        with pytest.raises(RuntimeError):
+            platform_factory.create_window_controller()
+
+
+class TestCreateOcrEngine:
+    """create_ocr_engine(name, mode) dispatches by (name, platform) pair."""
+
+    def test_apple_on_darwin_returns_apple_vision_engine(self, monkeypatch):
+        """AppleVisionEngine's constructor touches no macOS-only API (ocrmac
+        is imported lazily inside recognize()), so this exercises the real
+        import/instantiation, not a fake."""
+        monkeypatch.setattr(platform_factory.sys, "platform", "darwin")
+
+        from kindle2pdf.ocr.apple_vision import AppleVisionEngine
+
+        engine = platform_factory.create_ocr_engine("apple", PageMode.HORIZONTAL)
+
+        assert isinstance(engine, AppleVisionEngine)
+
+    def test_apple_on_win32_raises_value_error_with_guidance(self, monkeypatch):
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+
+        with pytest.raises(ValueError, match="windows"):
+            platform_factory.create_ocr_engine("apple", PageMode.HORIZONTAL)
+
+    def test_windows_on_darwin_raises_value_error_with_guidance(self, monkeypatch):
+        monkeypatch.setattr(platform_factory.sys, "platform", "darwin")
+
+        with pytest.raises(ValueError, match="apple"):
+            platform_factory.create_ocr_engine("windows", PageMode.HORIZONTAL)
+
+    def test_windows_on_win32_raises_not_implemented(self, monkeypatch):
+        """Windows OCR (winocr/yomitoku-backed) is not implemented until a later stage."""
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+
+        with pytest.raises(NotImplementedError):
+            platform_factory.create_ocr_engine("windows", PageMode.HORIZONTAL)
+
+    def test_unknown_name_raises_value_error(self, monkeypatch):
+        monkeypatch.setattr(platform_factory.sys, "platform", "darwin")
+
+        with pytest.raises(ValueError):
+            platform_factory.create_ocr_engine("bogus", PageMode.HORIZONTAL)
+
+
+class TestBootstrapPlatform:
+    """bootstrap_platform() sets Per-Monitor-V2 DPI awareness on win32 only."""
+
+    def test_darwin_is_a_no_op(self, monkeypatch):
+        """No ctypes glue is invoked at all when not on win32."""
+        calls = []
+        monkeypatch.setattr(platform_factory.sys, "platform", "darwin")
+        monkeypatch.setattr(
+            platform_factory,
+            "_set_process_dpi_awareness_context",
+            lambda value: calls.append(("context", value)) or True,
+        )
+        monkeypatch.setattr(
+            platform_factory,
+            "_set_process_dpi_awareness",
+            lambda value: calls.append(("shcore", value)),
+        )
+
+        platform_factory.bootstrap_platform()
+
+        assert calls == []
+
+    def test_win32_calls_per_monitor_v2_context_first(self, monkeypatch):
+        """The Per-Monitor-V2 DPI_AWARENESS_CONTEXT path is tried first, and
+        a successful call skips the shcore fallback."""
+        calls = []
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+        monkeypatch.setattr(
+            platform_factory,
+            "_set_process_dpi_awareness_context",
+            lambda value: calls.append(("context", value)) or True,
+        )
+        monkeypatch.setattr(
+            platform_factory,
+            "_set_process_dpi_awareness",
+            lambda value: calls.append(("shcore", value)),
+        )
+
+        platform_factory.bootstrap_platform()
+
+        assert calls == [("context", platform_factory._DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)]
+
+    def test_win32_falls_back_to_shcore_when_context_call_returns_false(self, monkeypatch):
+        """A falsy return (older Windows without the V2 API) falls back to
+        the shcore.SetProcessDpiAwareness path."""
+        calls = []
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+        monkeypatch.setattr(
+            platform_factory, "_set_process_dpi_awareness_context", lambda value: False
+        )
+        monkeypatch.setattr(
+            platform_factory,
+            "_set_process_dpi_awareness",
+            lambda value: calls.append(("shcore", value)),
+        )
+
+        platform_factory.bootstrap_platform()
+
+        assert calls == [("shcore", platform_factory._PROCESS_PER_MONITOR_DPI_AWARE)]
+
+    def test_win32_swallows_context_call_os_error_and_falls_back(self, monkeypatch):
+        """An OSError from the context call (e.g. access-denied because DPI
+        awareness was already set elsewhere in-process) is swallowed, and the
+        shcore fallback is still attempted."""
+        calls = []
+
+        def _raising_context(value):
+            raise OSError("access denied")
+
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+        monkeypatch.setattr(
+            platform_factory, "_set_process_dpi_awareness_context", _raising_context
+        )
+        monkeypatch.setattr(
+            platform_factory,
+            "_set_process_dpi_awareness",
+            lambda value: calls.append(("shcore", value)),
+        )
+
+        platform_factory.bootstrap_platform()
+
+        assert calls == [("shcore", platform_factory._PROCESS_PER_MONITOR_DPI_AWARE)]
+
+    def test_win32_swallows_shcore_os_error_too(self, monkeypatch):
+        """An OSError from the shcore fallback is also swallowed -- DPI
+        awareness is best-effort, never fatal to the CLI."""
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+        monkeypatch.setattr(
+            platform_factory, "_set_process_dpi_awareness_context", lambda value: False
+        )
+
+        def _raising_shcore(value):
+            raise OSError("access denied")
+
+        monkeypatch.setattr(
+            platform_factory, "_set_process_dpi_awareness", _raising_shcore
+        )
+
+        # Must not raise.
+        platform_factory.bootstrap_platform()

@@ -1,0 +1,186 @@
+"""Platform dispatch: choose macOS or Windows implementations at runtime.
+
+kindle2pdf's OS-coupled surface is small (screen capture, window control,
+OCR) and every concrete implementation lives in its own module. This module
+is the single place that decides, based on `sys.platform`, which concrete
+class or function to use -- so `cli.py` and other callers depend only on
+these factory functions, never on a platform-specific class directly.
+
+Platform-specific imports (Quartz/AppKit-backed mac classes, ctypes-backed
+Windows glue) are done *inside* each function body, never at module import
+time. This keeps platform_factory.py itself importable on any OS, which
+matters because its dispatch *logic* (which branch runs for which platform)
+is exercised by unit tests that must run on any OS, not only the target
+platform of a given branch.
+"""
+
+import ctypes
+import sys
+
+from kindle2pdf.models import PageMode
+from kindle2pdf.ocr.base import OcrEngine
+
+# DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, as defined by winuser.h
+# ((DPI_AWARENESS_CONTEXT)-4). Passed to user32!SetProcessDpiAwarenessContext.
+_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+
+# PROCESS_PER_MONITOR_DPI_AWARE, from shcore's PROCESS_DPI_AWARENESS enum.
+# Passed to shcore!SetProcessDpiAwareness as the fallback for Windows hosts
+# without the Per-Monitor-V2 API (pre-Creators Update).
+_PROCESS_PER_MONITOR_DPI_AWARE = 2
+
+
+def default_ocr_engine_name() -> str:
+    """Pick the default `--ocr` engine name for the running platform.
+
+    Returns:
+        "apple" on macOS, "windows" on Windows.
+
+    Raises:
+        RuntimeError: On any other platform (kindle2pdf only targets
+            macOS/Kindle for Mac and Windows/Kindle for PC).
+    """
+    if sys.platform == "darwin":
+        return "apple"
+    if sys.platform == "win32":
+        return "windows"
+    raise RuntimeError(f"サポートされていないプラットフォームです: {sys.platform}")
+
+
+def create_capturer():
+    """Create the screen capturer implementation for the running platform.
+
+    Returns:
+        A ScreenCapturer (macOS, Quartz-backed) instance.
+
+    Raises:
+        NotImplementedError: On win32 (mss-backed capturer not implemented yet).
+        RuntimeError: On any other platform.
+    """
+    if sys.platform == "darwin":
+        from kindle2pdf.screen_capturer import ScreenCapturer
+
+        return ScreenCapturer()
+    if sys.platform == "win32":
+        raise NotImplementedError(
+            "Windows 版のキャプチャ実装（mss ベース）は未実装です。"
+        )
+    raise RuntimeError(f"サポートされていないプラットフォームです: {sys.platform}")
+
+
+def create_window_controller():
+    """Create the window controller implementation for the running platform.
+
+    Returns:
+        A WindowController (macOS, AppleScript/AppKit-backed) instance.
+
+    Raises:
+        NotImplementedError: On win32 (ctypes-backed controller not implemented yet).
+        RuntimeError: On any other platform.
+    """
+    if sys.platform == "darwin":
+        from kindle2pdf.window_controller import WindowController
+
+        return WindowController()
+    if sys.platform == "win32":
+        raise NotImplementedError(
+            "Windows 版のウィンドウ制御実装（ctypes ベース）は未実装です。"
+        )
+    raise RuntimeError(f"サポートされていないプラットフォームです: {sys.platform}")
+
+
+def create_ocr_engine(name: str, mode: PageMode) -> OcrEngine:
+    """Create the OCR engine implementation for the given name and platform.
+
+    Args:
+        name: "apple" or "windows" (the `--ocr` CLI choice).
+        mode: Page orientation mode. Unused for now (AppleVisionEngine
+            dispatches on mode internally at recognize() time); accepted here
+            so the Windows engine (winocr/yomitoku dispatch) can use it once
+            implemented, without changing this function's call sites.
+
+    Returns:
+        An OcrEngine instance matching name.
+
+    Raises:
+        ValueError: If name does not match the running platform (e.g. "apple"
+            on Windows), or name is not a recognized engine name. The message
+            names the correct `--ocr` value to use instead.
+        NotImplementedError: "windows" on win32 (winocr/yomitoku engine not
+            implemented yet).
+    """
+    if name == "apple":
+        if sys.platform == "darwin":
+            from kindle2pdf.ocr.apple_vision import AppleVisionEngine
+
+            return AppleVisionEngine()
+        raise ValueError(
+            "「apple」OCRエンジンはmacOS専用です。Windowsでは --ocr windows を指定してください。"
+        )
+
+    if name == "windows":
+        if sys.platform == "win32":
+            raise NotImplementedError(
+                "Windows 版のOCRエンジン実装（winocr/yomitoku ベース）は未実装です。"
+            )
+        raise ValueError(
+            "「windows」OCRエンジンはWindows専用です。macOSでは --ocr apple を指定してください。"
+        )
+
+    raise ValueError(f"不明なOCRエンジンです: {name!r}（apple / windows のいずれかを指定してください）。")
+
+
+def bootstrap_platform() -> None:
+    """One-time platform setup to run before any capture/window operation.
+
+    On Windows, sets Per-Monitor-V2 DPI awareness so window rectangles,
+    SetCursorPos, and screen capture all agree on the same physical-pixel
+    coordinate space regardless of per-monitor scaling. No-op on macOS
+    (Quartz APIs already report physical pixels).
+    """
+    if sys.platform != "win32":
+        return
+    _set_per_monitor_v2_dpi_awareness()
+
+
+def _set_per_monitor_v2_dpi_awareness() -> None:
+    """Best-effort DPI-awareness setup, preferring the Per-Monitor-V2 API.
+
+    Tries `SetProcessDpiAwarenessContext` (Windows 10 1703+) first; if it is
+    unavailable or declines (e.g. already set by another in-process caller --
+    an access-denied OSError is the observed signal for that), falls back to
+    the older `shcore.SetProcessDpiAwareness` (Windows 8.1+). Both calls are
+    best-effort: a book capture should not fail merely because DPI awareness
+    could not be (re)asserted.
+    """
+    try:
+        if _set_process_dpi_awareness_context(_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2):
+            return
+    except OSError:
+        # E.g. E_ACCESSDENIED: DPI awareness was already set for this
+        # process (by the OS manifest or an earlier call) -- fine, no-op.
+        pass
+
+    try:
+        _set_process_dpi_awareness(_PROCESS_PER_MONITOR_DPI_AWARE)
+    except OSError:
+        pass
+
+
+def _set_process_dpi_awareness_context(value: int) -> bool:
+    """Thin glue over user32!SetProcessDpiAwarenessContext.
+
+    Isolated as its own module-level function so tests can monkeypatch it
+    without touching the real Win32 API (ctypes.windll only exists on
+    Windows, so this function's body must never execute on other platforms).
+    """
+    return bool(ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(value)))
+
+
+def _set_process_dpi_awareness(value: int) -> None:
+    """Thin glue over shcore!SetProcessDpiAwareness.
+
+    Isolated as its own module-level function so tests can monkeypatch it
+    without touching the real Win32 API.
+    """
+    ctypes.windll.shcore.SetProcessDpiAwareness(value)
