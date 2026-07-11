@@ -791,6 +791,70 @@ class TestRunCommandFocusTimeoutWiring:
         assert run_config.focus_timeout_seconds == 15.5
 
 
+class TestRunCommandDropLastPageWiring:
+    """--drop-last-page/--keep-last-page must reach RunConfig.drop_last_page,
+    defaulting to True when the option is omitted."""
+
+    def test_default_wires_drop_last_page_true(self, tmp_path):
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        try:
+            runner = CliRunner()
+            result = runner.invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code == 0, result.output
+        run_config = mocks["orchestrator"].return_value.run.call_args[0][0]
+        assert run_config.drop_last_page is True
+
+    def test_keep_last_page_wires_drop_last_page_false(self, tmp_path):
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        try:
+            runner = CliRunner()
+            result = runner.invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                    "--keep-last-page",
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code == 0, result.output
+        run_config = mocks["orchestrator"].return_value.run.call_args[0][0]
+        assert run_config.drop_last_page is False
+
+
 class TestRunCommandCheckpointScope:
     """The checkpoint file must be scoped by title so a second book in the
     same --output-dir does not inherit the first book's resume state."""

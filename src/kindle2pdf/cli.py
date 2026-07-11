@@ -250,6 +250,12 @@ def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
     help="Kindleウィンドウがフォアグラウンドに復帰するまで待つ最大秒数。超過すると中断する。",
 )
 @click.option(
+    "--drop-last-page/--keep-last-page",
+    default=True,
+    show_default=True,
+    help="書籍末尾の奥付ページをスキャン後に破棄する。奥付が無い書籍や部分スキャンでは --keep-last-page を指定する。",
+)
+@click.option(
     "--config",
     type=click.Path(dir_okay=False, path_type=Path),
     default=str(_DEFAULT_CONFIG_PATH),
@@ -273,6 +279,7 @@ def run(
     grayscale: bool,
     jpeg_quality: int,
     focus_timeout: float,
+    drop_last_page: bool,
     config: Path,
 ) -> None:
     """キャリブレーション済みのKindleウィンドウをキャプチャしてPDFを生成する。"""
@@ -323,6 +330,7 @@ def run(
         ocr=ocr,
         optimize=optimize_config,
         focus_timeout_seconds=focus_timeout,
+        drop_last_page=drop_last_page,
     )
 
     output_dir_path = Path(output_dir)

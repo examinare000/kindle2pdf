@@ -175,6 +175,25 @@ class PdfWriter:
         """Return the current number of pages in the document."""
         return self._doc.page_count
 
+    def drop_last_page(self) -> None:
+        """Remove the physical last page from the in-memory document.
+
+        The book's colophon (奥付) at the very end is unwanted once the book
+        has been fully read; deciding *whether* the last captured page is
+        actually the colophon (i.e. whether natural end-of-book was reached)
+        is the Orchestrator's job -- this method only provides the removal
+        mechanism. No incremental/clean save is performed here: fitz's
+        incremental-save format is not trusted to correctly represent a page
+        deletion, so the removal only becomes durable once the caller
+        subsequently calls finalize(), which performs a full clean rewrite.
+
+        A no-op when the document has no pages, so callers don't need to
+        special-case an already-empty document.
+        """
+        if self._doc.page_count == 0:
+            return
+        self._doc.delete_page(self._doc.page_count - 1)
+
     def finalize(self, title: str | None, author: str | None) -> None:
         """Set PDF metadata, write a garbage-collected clean save, and close.
 

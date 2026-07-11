@@ -115,6 +115,12 @@ class Orchestrator:
         prev_settled: Optional[Image.Image] = None
         same_streak = 0
         prev_sha = self._checkpoint.last_page_sha()
+        # Only a run that reaches the natural end of the book (the
+        # same_streak >= stop_after break below) has actually captured the
+        # colophon as its last page. A max_pages cutoff means the book was
+        # only partially scanned, so its last page is ordinary content, not
+        # a colophon -- it must never be dropped.
+        reached_end_of_book = False
 
         # Initial overlay defense: park the cursor away from the capture
         # region before the first capture, in case a stray cursor/tooltip
@@ -160,6 +166,7 @@ class Orchestrator:
                 # the end of the book. Discard -- do not add a page.
                 same_streak += 1
                 if same_streak >= config.stop_after:
+                    reached_end_of_book = True
                     break
                 if same_streak == 1:
                     # One-shot recovery for the residual case where Kindle
@@ -211,6 +218,20 @@ class Orchestrator:
             raise RuntimeError(
                 "No pages were captured; refusing to finalize an empty PDF."
             )
+
+        # Drop the book's colophon (奥付) -- but only when this run itself
+        # reached natural end-of-book (a max_pages cutoff never got there,
+        # so its last page is ordinary content) and only when the caller
+        # opted in via config.drop_last_page. The page_count() > 1 guard
+        # avoids ever emptying the PDF when the entire scan yielded a single
+        # page. finalize()'s clean save (see PdfWriter.finalize) is what
+        # actually persists the removal to disk.
+        if (
+            reached_end_of_book
+            and config.drop_last_page
+            and self._pdf.page_count() > 1
+        ):
+            self._pdf.drop_last_page()
 
         self._pdf.finalize(config.title, config.author)
         # The book is complete: clear the checkpoint so a later run over the
