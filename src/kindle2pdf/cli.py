@@ -187,7 +187,7 @@ def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
     "--mode",
     type=click.Choice([m.value for m in PageMode]),
     required=True,
-    help="書籍の綴じ方向（vertical=右綴じ縦書き・次ページ=左矢印 / horizontal=左綴じ横書き・次ページ=右矢印）。OCR エンジン（vertical=LiveText（macOS Sonoma以降）/ horizontal=Vision）と物理キー送り方向も自動決定する。",
+    help="書籍の綴じ方向（vertical=右綴じ縦書き・次ページ=左矢印 / horizontal=左綴じ横書き・次ページ=右矢印）。OCR エンジン（vertical=縦書き専用エンジン: macOS=LiveText（Sonoma以降）・Windows=yomitoku / horizontal=横書き標準エンジン: macOS=Vision・Windows=winocr）と物理キー送り方向も自動決定する。",
 )
 @click.option(
     "--turn",

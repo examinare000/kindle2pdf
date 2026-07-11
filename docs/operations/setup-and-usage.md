@@ -1,7 +1,7 @@
 # 運用文書: セットアップ・利用手順・トラブルシューティング
 
 - 対象読者: 本アプリの利用者（開発者本人）
-- 最終更新日: 2026-07-07
+- 最終更新日: 2026-07-12
 - 関連: `../prd/kindle2pdf-prd.md` / `../design/pipeline-and-states.md`
 
 > 本アプリは**自分が所有する書籍を私的利用目的でアーカイブ**するためのもの。
@@ -118,3 +118,54 @@ uv run kindle2pdf compact output/book.pdf --jpeg-quality 70 --max-width 800
 | 途中で落ちた | クラッシュ・中断 | 同じ `--output-dir`・同じ書名で再実行し追記再開（起動時に PDF とチェックポイントを突合）。完了済みの本はチェックポイントが自動削除されるため新規扱い |
 | 縦書きで抽出テキストの順序が乱れる | OCR 語順 / mode 指定誤り | 本アプリは読み順ソート済み（右列→左列→列内上→下）。乱れる場合は `--mode vertical` を確認 |
 | `--mode vertical` で ImportError（ocrmac） | macOS Sonoma 未満（LiveText 非対応） | 縦書き OCR は macOS Sonoma 以降必須。OS をアップデートするか、該当書籍は `--mode horizontal` で読み込み |
+| （Windows）Kindle for PC のウィンドウが見つからない（`activate()` で RuntimeError） | プロセス名が既定の `kindle.exe` と異なる、または Kindle for PC が起動していない | Kindle for PC を起動してから再実行。実行ファイル名が異なる場合は既定の `exe_names` と一致するか確認（実機検証対象） |
+| （Windows）winocr で日本語が認識されない/言語パック関連のエラー | 日本語 OCR 言語パック未導入 | §7.2 の手順で確認し、未導入なら管理者権限の PowerShell で `Add-WindowsCapability -Online -Name "Language.OCR~~~ja-JP~0.0.1.0"` を実行 |
+| （Windows）`--mode vertical` で「yomitoku が未インストール」エラー | `vertical-win` extra を sync していない | `uv sync --extra vertical-win` を実行（torch 込みで数 GB のダウンロードが発生） |
+
+## 7. Windows (Kindle for PC)
+
+macOS 版（§1〜§6）とは別マシン・別 OS での運用を前提とする（ADR-010: キャリブレーション値は
+OS 間で使い回せない）。以下は Windows 固有の前提・セットアップ・注意事項。
+
+### 7.1 前提環境
+
+| 項目 | 内容 |
+|------|------|
+| OS | Windows 11 |
+| Python | 3.12 以上 |
+| パッケージ管理 | `uv` |
+| 対象アプリ | Kindle for PC 2.x（通常の Win32 ウィンドウ・Qt/webview 製。UWP/Store 版ではない） |
+
+### 7.2 セットアップ
+
+1. 依存を導入する。
+   - 横書き書籍のみ利用する場合: `uv sync`（winocr・mss を含む既定構成。yomitoku/torch は導入しない）
+   - 縦書き（右綴じ）書籍も利用する場合: `uv sync --extra vertical-win`
+     - yomitoku が torch に依存するため、CPU 版 torch を含め合計で数 GB のダウンロード・
+       ディスク使用が発生する
+     - 初回の縦書きページ認識時に、yomitoku のモデルファイルが Hugging Face Hub から
+       自動ダウンロードされる（要ネットワーク接続）
+2. 日本語 OCR 言語パックを確認・導入する。
+   - 確認（**管理者権限不要**）:
+     ```powershell
+     uv run python -c "import winocr; print([l.language_tag for l in winocr.OcrEngine.available_recognizer_languages])"
+     ```
+     出力に `ja` が含まれていれば導入済み。
+   - 未導入の場合、**管理者権限**の PowerShell で以下を実行する:
+     ```powershell
+     Add-WindowsCapability -Online -Name "Language.OCR~~~ja-JP~0.0.1.0"
+     ```
+3. macOS の TCC（画面収録・アクセシビリティ）に相当する権限設定は**不要**。Windows には
+   同種のプリフライト確認機構が存在しないため、追加の権限付与作業はない。
+
+### 7.3 キャリブレーション座標の計測
+
+- Windows 版の座標は**物理 px・仮想スクリーン座標**（マルチモニタ構成での負座標を許容）。
+  macOS の pt とは単位が異なるため、**mac 用に取得した `calibration.json` の値を Windows で
+  そのまま使い回すことはできない**（ADR-010: OS ごとに個別取得する運用を前提とする）。
+- 計測方法の例: PowerToys の「Mouse Utilities」（カーソル座標のオーバーレイ表示）や、任意の
+  スクリーンショットツールで Kindle for PC の本文領域の左上座標・幅・高さを控える。
+- 150% 等の DPI スケーリング環境でも、CLI 起動時に `bootstrap_platform()` が Per-Monitor-V2
+  DPI awareness を設定するため、計測・キャプチャ・ウィンドウ矩形の基準はすべて物理 px で
+  一致する。DPI awareness が未設定のままだと、スケーリングされた論理 px 値と物理 px 値が
+  ずれ、計測した座標とキャプチャ結果が食い違う。
