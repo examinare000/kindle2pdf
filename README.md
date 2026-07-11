@@ -70,6 +70,9 @@ uv run kindle2pdf run --mode vertical --title "書名"
 | `--max-pages` | `999` | 最大キャプチャページ数（再開を跨ぐ累積の安全弁） |
 | `--focus-timeout` | `60` | Kindle 前面喪失時の自動復帰待機時間（秒）。超過で中止、checkpoint 保持 |
 | `--optimize` / `--no-optimize` / `--max-width` / `--grayscale` / `--jpeg-quality` | 有効 / — / — / 無効 / `80` | 画像最適化（既定で JPEG q80・カラー圧縮。`--no-optimize` でロスレス PNG） |
+| `--drop-last-page` / `--keep-last-page` | 破棄 | 書籍末尾の奥付ページをスキャン後に破棄（自然終了到達時のみ・残り2ページ以上時）。奥付が無い書籍/部分スキャンは `--keep-last-page` |
+
+奥付破棄は end-of-book 自然終了時のみ発火し、`--max-pages` による打ち切りでは無効（本文の途中で終わった run の最終ページは奥付ではないため）。
 
 ### `compact` で既存 PDF を圧縮
 
