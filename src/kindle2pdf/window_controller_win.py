@@ -473,14 +473,23 @@ class WindowsWindowController:
     def is_frontmost(self) -> bool:
         """Check whether the Kindle process currently owns the foreground window.
 
+        Revalidates the resolved window on every call (via _resolve_hwnd(),
+        same as every other public method here) rather than trusting a
+        cached pid indefinitely: if Kindle is closed and relaunched (new
+        hwnd/pid) while the orchestrator is passively polling this method
+        (`_recover_focus` deliberately never calls activate() during passive
+        polling), a stale pid would otherwise never match the new window's
+        foreground pid again. _resolve_hwnd() keeps this cheap in the common
+        case -- a valid cached hwnd costs one is_window_valid() call, not a
+        full re-enumeration.
+
         Returns:
             True if the foreground window's PID matches the resolved Kindle
             PID; False if it does not match or the Kindle window could not
             be resolved.
         """
-        if self._pid is None:
-            self._resolve_hwnd()
-        if self._pid is None:
+        hwnd = self._resolve_hwnd()
+        if hwnd is None:
             return False
         foreground_pid = get_foreground_window_pid()
         return foreground_pid is not None and foreground_pid == self._pid

@@ -111,23 +111,95 @@ class TestMatchesKindleProcess:
         assert matches_kindle_process(r"C:\Apps\OtherKindle.exe", ("kindle.exe", "otherkindle.exe"))
 
 
-def _make_controller(monkeypatch, *, windows, image_paths=None):
-    """Build a WindowsWindowController with enumerate_top_level_windows and
-    get_process_image_path monkeypatched to a scripted window list.
+def _make_controller(monkeypatch, *, windows, image_paths=None, is_valid=True):
+    """Build a WindowsWindowController with enumerate_top_level_windows,
+    get_process_image_path, and is_window_valid monkeypatched to scripted
+    values.
 
     Args:
         windows: list of (hwnd, pid) tuples returned by
             enumerate_top_level_windows().
         image_paths: dict of {pid: image_path} used by get_process_image_path.
+        is_valid: bool or (hwnd -> bool) callable used by is_window_valid.
+            Defaults to always-True so a resolved hwnd stays cached across
+            calls, matching the common case; tests exercising cache
+            invalidation override this explicitly. Without this default,
+            any test that resolves the Kindle window more than once (e.g.
+            ensure_frontmost's retry loop, which now calls is_frontmost()
+            -- and therefore _resolve_hwnd() -- on every attempt) would fall
+            through to the real, unmocked is_window_valid on the second
+            call, and `ctypes.windll` does not exist on non-Windows
+            platforms.
     """
     import kindle2pdf.window_controller_win as wcw
 
     image_paths = image_paths or {}
+    is_valid_fn = is_valid if callable(is_valid) else (lambda hwnd: is_valid)
     monkeypatch.setattr(wcw, "enumerate_top_level_windows", lambda: windows)
     monkeypatch.setattr(
         wcw, "get_process_image_path", lambda pid: image_paths.get(pid)
     )
+    monkeypatch.setattr(wcw, "is_window_valid", is_valid_fn)
     return WindowsWindowController()
+
+
+class TestResolveHwndCaching:
+    """Tests for _resolve_hwnd()'s cache-reuse vs re-enumeration branches,
+    exercised through get_window_frame() (any public method that resolves
+    the Kindle window goes through the same _resolve_hwnd() cache)."""
+
+    def test_valid_cached_hwnd_is_reused_without_re_enumeration(self, monkeypatch):
+        """Two consecutive calls with a still-valid cached hwnd must only
+        enumerate windows once -- the whole point of caching the hwnd."""
+        import kindle2pdf.window_controller_win as wcw
+
+        enumerate_calls = []
+
+        def _enumerate():
+            enumerate_calls.append(1)
+            return [(111, 100)]
+
+        monkeypatch.setattr(wcw, "enumerate_top_level_windows", _enumerate)
+        monkeypatch.setattr(
+            wcw, "get_process_image_path", lambda pid: r"C:\Amazon\Kindle\kindle.exe"
+        )
+        monkeypatch.setattr(wcw, "is_window_valid", lambda hwnd: True)
+        monkeypatch.setattr(wcw, "get_extended_frame", lambda hwnd: (0, 0, 100, 100))
+        controller = WindowsWindowController()
+
+        controller.get_window_frame()
+        controller.get_window_frame()
+
+        assert len(enumerate_calls) == 1
+
+    def test_invalid_cached_hwnd_triggers_re_enumeration(self, monkeypatch):
+        """When is_window_valid reports the cached hwnd as stale (e.g.
+        Kindle was closed and relaunched with a new hwnd), the second call
+        must re-enumerate rather than trust the cache."""
+        import kindle2pdf.window_controller_win as wcw
+
+        enumerate_calls = []
+        windows_sequence = iter([[(111, 100)], [(222, 200)]])
+
+        def _enumerate():
+            enumerate_calls.append(1)
+            return next(windows_sequence)
+
+        monkeypatch.setattr(wcw, "enumerate_top_level_windows", _enumerate)
+        monkeypatch.setattr(
+            wcw, "get_process_image_path", lambda pid: r"C:\Amazon\Kindle\kindle.exe"
+        )
+        # The cached hwnd is never valid here, forcing re-enumeration on
+        # every call where a cache exists (the first call has no cache yet,
+        # so is_window_valid is not even consulted for it).
+        monkeypatch.setattr(wcw, "is_window_valid", lambda hwnd: False)
+        monkeypatch.setattr(wcw, "get_extended_frame", lambda hwnd: (hwnd, hwnd, 1, 1))
+        controller = WindowsWindowController()
+
+        controller.get_window_frame()
+        controller.get_window_frame()
+
+        assert len(enumerate_calls) == 2
 
 
 class TestWindowsWindowControllerActivate:
@@ -219,6 +291,60 @@ class TestWindowsWindowControllerIsFrontmost:
         monkeypatch.setattr(wcw, "get_foreground_window_pid", lambda: 100)
 
         assert controller.is_frontmost() is False
+
+    def test_valid_cache_is_reused_without_re_enumeration(self, monkeypatch):
+        """Happy path: the cached hwnd/pid stays valid across repeated
+        is_frontmost() calls, so no re-enumeration happens (revalidation
+        must stay cheap in the common case)."""
+        import kindle2pdf.window_controller_win as wcw
+
+        enumerate_calls = []
+
+        def _enumerate():
+            enumerate_calls.append(1)
+            return [(111, 100)]
+
+        monkeypatch.setattr(wcw, "enumerate_top_level_windows", _enumerate)
+        monkeypatch.setattr(
+            wcw, "get_process_image_path", lambda pid: r"C:\Amazon\Kindle\kindle.exe"
+        )
+        monkeypatch.setattr(wcw, "is_window_valid", lambda hwnd: True)
+        monkeypatch.setattr(wcw, "get_foreground_window_pid", lambda: 100)
+        controller = WindowsWindowController()
+
+        assert controller.is_frontmost() is True
+        assert controller.is_frontmost() is True
+
+        assert len(enumerate_calls) == 1
+
+    def test_stale_cache_is_replaced_by_new_kindle_window(self, monkeypatch):
+        """If Kindle is closed and relaunched (new hwnd/pid) while the
+        orchestrator is passively polling is_frontmost() (which never calls
+        activate(), by design), the stale cached pid must not be compared
+        against forever -- the new window's pid must be detected once its
+        hwnd is re-resolved."""
+        import kindle2pdf.window_controller_win as wcw
+
+        windows_sequence = iter([[(111, 100)], [(222, 200)]])
+        monkeypatch.setattr(
+            wcw, "enumerate_top_level_windows", lambda: next(windows_sequence)
+        )
+        monkeypatch.setattr(
+            wcw, "get_process_image_path", lambda pid: r"C:\Amazon\Kindle\kindle.exe"
+        )
+        # hwnd=111 (resolved on the first call) is now stale; hwnd=222 (from
+        # the re-enumeration) is valid.
+        monkeypatch.setattr(wcw, "is_window_valid", lambda hwnd: hwnd == 222)
+        controller = WindowsWindowController()
+
+        # First call resolves hwnd=111/pid=100; it is not foreground.
+        monkeypatch.setattr(wcw, "get_foreground_window_pid", lambda: 999)
+        assert controller.is_frontmost() is False
+
+        # Second call: cached hwnd=111 is now invalid -> re-enumerate ->
+        # resolves hwnd=222/pid=200, which is foreground.
+        monkeypatch.setattr(wcw, "get_foreground_window_pid", lambda: 200)
+        assert controller.is_frontmost() is True
 
 
 class TestWindowsWindowControllerEnsureFrontmost:
