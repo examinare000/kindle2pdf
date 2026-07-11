@@ -77,14 +77,27 @@ Windows 版対応にあたる構造。
   `Add-WindowsCapability -Online -Name "Language.OCR~~~ja-JP~0.0.1.0"` を実行する
   （`docs/operations/setup-and-usage.md` 「Windows (Kindle for PC)」節参照）。
 
+## 実機検証（2026-07-12）
+
+Microsoft Store 版 "Amazon Kindle: Reading App" を用いた実機検証で、winocr（横書き）・
+yomitoku（縦書き）の両パスの動作を確認した。
+
+- **winocr（横書き）**: 実際にレンダリングされた日本語ページを単語単位 bbox 付きで正しく
+  認識。ja 言語パックは検証機に導入済み（`available_recognizer_languages == ['en-US', 'ja']`）。
+- **yomitoku（縦書き）**: 右→左の正しい読み順で一貫したテキストを認識。**CPU 実測で約 40
+  秒/ページ**（初回はモデル初期化を含み約 77 秒）。使用した torch は **2.13.0+cpu**。
+  縦書きの書籍を CPU のみで大量ページ処理する場合、この速度が実務上の制約になる点に注意
+  （GPU/CUDA があれば高速化の余地があるが、本アプリの既定構成では未検証）。
+- エンドツーエンドで `run --mode vertical` による 3 ページ PDF 生成を確認し、本文ページの
+  抽出文字数（1358/1255 文字）・読み順とも正常だった（詳細は ADR-010「実機検証結果」節）。
+
 ## 例外
 
-- yomitoku の実際の縦書き認識精度・列の右→左順序が PDF テキスト層に正しく載るかは
-  実機検証対象（feature spec チェックリスト項目 8）。API 形状は yomitoku 本体のソース
-  （`ocr.py` / `schemas/document_analyzer.py`）を読んで確認したものであり、実行して
-  確認したものではない（yomitoku は torch 重量のため開発機には未導入）。
-- winocr での日本語横書き認識自体は、この開発機にインストール済みの ja 言語パックを用いて
-  実際に動作確認済み（`docs/operations/setup-and-usage.md` 参照）。
+- yomitoku の実際の縦書き認識精度・列の右→左順序は 2026-07-12 の実機検証で確認済み
+  （上記「実機検証」節）。CPU 実測で約 40 秒/ページと低速なため、長編の縦書き書籍を CPU
+  のみで処理する場合は所要時間に注意（運用上の注意は
+  `docs/operations/setup-and-usage.md` 「Windows (Kindle for PC)」節を参照）。
+- winocr での日本語横書き認識は、開発機・実機検証の両方で実際に動作確認済み。
 
 ## 参考資料
 

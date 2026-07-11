@@ -7,8 +7,11 @@
 ## 背景
 
 kindle2pdf は元々 macOS 専用（Quartz ネイティブキャプチャ・AppleScript ウィンドウ制御・
-Apple Vision/LiveText OCR）。ユーザーが Windows 11 + Kindle for PC 2.x（`Kindle.exe`、
-通常の Win32 ウィンドウ・Qt/webview 製。UWP/Store 版ではない）でも使いたいという要求がある。
+Apple Vision/LiveText OCR）。ユーザーが Windows 11 + Kindle for PC（レガシー版 2.x、および
+Microsoft Store 版 "Amazon Kindle: Reading App"）でも使いたいという要求がある。検討当初は
+Store 版が UWP/`ApplicationFrameHost` にホストされる可能性を考慮していたが、実機検証の結果
+（後述「実機検証結果」節）、**両バージョンとも `Kindle.exe` が直接所有する通常の Win32
+トップレベルウィンドウ**であることが確認された。
 
 `orchestrator` / `models` / `page_detector` / `image_optimizer` / `pdf_writer` /
 `checkpoint` / `config_store` / `calibrator` / `ocr/base` はすでにプラットフォーム中立
@@ -29,15 +32,17 @@ Apple Vision/LiveText OCR）。ユーザーが Windows 11 + Kindle for PC 2.x（
 | キャプチャ: DXGI Desktop Duplication | 高性能（GPU 直結） | COM 操作を伴う実装が複雑。本用途（数秒に 1 回のキャプチャ）にはオーバースペック |
 | ウィンドウ矩形: `GetWindowRect` | シンプル・広く使われる | Windows 10/11 の DWM が付与するドロップシャドウ等の余白を含み、ユーザーが実際に見る枠と一致しない |
 | ウィンドウ矩形: `DWMWA_EXTENDED_FRAME_BOUNDS`（採用） | ユーザーが視認する可視フレームと一致する | DWM 非対応・無効化環境では失敗しうる → `GetWindowRect` へのフォールバックで担保 |
-| 前面化: `AttachThreadInput` | 確実性が高いとされる手法 | 呼び出し元と対象スレッドの入力キューを結合するという副作用の大きい手法。本用途には過剰 |
-| 前面化: ALT キータップ（採用） | `SendInput` で ALT キーを down/up するだけで Windows の foreground lock 制限を回避できる。副作用が小さい | 一部環境で効かない可能性がある（実機検証対象） |
+| 前面化: `AttachThreadInput`（採用、2026-07-12 実機検証を経て変更） | 前面スレッドの入力キューに一時的にアタッチすることで `SetForegroundWindow` を確実に効かせられる。Microsoft Store 版 Kindle アプリに対し 3/3 で前面化成功を実機確認 | 呼び出し元と対象スレッドの入力キューを結合する副作用のある手法（アタッチは try/finally で必ずデタッチする実装で緩和） |
+| 前面化: ALT キータップ（当初採用 → 実機検証で不採用に変更） | `SendInput` で ALT キーを down/up するだけで Windows の foreground lock 制限を回避できる。副作用が小さい | **2026-07-12 の実機検証で不採用が確定**: Windows 11 では別プロセスが前面にある状態からの奪取に効果がないことを再現（Notepad 前面時に `ensure_frontmost()` が `False` のまま復帰しない） |
 
 ## 決定
 
 **兄弟モジュール + `platform_factory.py` による実行時振り分け**を採用する。
 Win32 バインディングは **ctypes のみ**（pywin32 不採用）。キャプチャは **mss**。
 ウィンドウ矩形は **`DWMWA_EXTENDED_FRAME_BOUNDS`**（失敗時 `GetWindowRect` フォールバック）。
-前面化は **ALT キータップ + `SetForegroundWindow`**。
+前面化は当初 **ALT キータップ + `SetForegroundWindow`** を採用したが、2026-07-12 の実機検証で
+Windows 11 上では別プロセスの前面ウィンドウに対して効果がないことが判明したため、
+**`AttachThreadInput` + `SetForegroundWindow`** に変更した（詳細は「実機検証結果」節）。
 
 ### 実装上の分離戦略（ADR-007 と同じ節立て）
 
@@ -111,11 +116,78 @@ DPI 仮想化後の論理値を返し、キャプチャ領域・ウィンドウ�
 （`mss` / `winocr`）は `win32` のみ、`yomitoku` は optional extra `vertical-win`
 （詳細は ADR-011）。
 
+## 実機検証結果（2026-07-12）
+
+Microsoft Store 版 "Amazon Kindle: Reading App" v1.0.18632
+（パッケージファミリ `AMZNKindle.AmazonKindleReadingApp_m1sc522ngdk36`）およびレガシー版
+Kindle for PC 2.7.1 に対し、実機検証を実施した。
+
+### プロセス検出（exe 名）
+
+Store 版でもプロセス名は変わらず **`Kindle.exe`**
+（実パス例: `C:\Program Files\WindowsApps\AMZNKindle.AmazonKindleReadingApp_1.0.18632.0_x86__m1sc522ngdk36\KatxopoApp\Kindle.exe`）。
+既定の `exe_names=("kindle.exe",)` のまま両バージョンを検出できることを確認した。
+
+### ウィンドウホスティング形態
+
+上記「背景」節のとおり、レガシー版・Store 版ともに `Kindle.exe` が直接所有する通常の Win32
+トップレベルウィンドウであり、`ApplicationFrameHost` の子ウィンドウ探索は不要。
+`enumerate_top_level_windows` + `get_extended_frame`（DWM）+ mss キャプチャがそのまま両
+バージョンに機能する。同一プロセスが可視トップレベルウィンドウを 2 つ持つ場合があるが、
+実際のリーダーウィンドウはタイトルが空でない方であり、既存の「タイトルを持つ方を優先」する
+ロジックがそのまま機能する。
+
+### ウィンドウタイトル
+
+Store 版のウィンドウタイトルは、ライブラリ画面・リーダー画面を問わず**常に文字列 "Kindle"
+固定**（アカウント名も書名も含まれない）。したがって `get_window_title()` は "Kindle" を
+返すのみでファイル名としては無意味であり、**Windows では `--title` の明示指定が事実上必須**
+となる（レガシー版 2.7.1 は「<氏名>さんの Kindle for PC」形式だった点と異なる）。
+`title_suffixes` の寛容な照合ロジックは非一致時に "Kindle" をそのまま素通しするため、
+実害はない（`window_controller_win.py` のクラス docstring 参照）。
+
+### 前面化（フォーカス奪取）
+
+ALT タップ方式は Windows 11 上で実際に失敗することを確認した（Notepad を前面にした状態から
+`ensure_frontmost()` が `False` のまま復帰しない事象を再現）。`AttachThreadInput` ベースの
+実装（本 ADR の「決定」節で採用変更済み）は Microsoft Store 版 Kindle アプリに対し 3/3 で
+前面化に成功した。
+
+### キャプチャ・DPI
+
+100% スケーリング環境で、mss によるキャプチャは DWM の可視フレームと画素単位で一致
+（1441x1080）。Per-Monitor-V2 DPI awareness ブートストラップは問題なく機能した。
+
+### ページ送り
+
+- **CLICK は無条件で機能する**。右綴じ縦書き本では、本文左端付近のクリックが「次ページ」
+  として機能する。
+- **KEY（矢印キー）はリーダーのコンテンツペインがキーボードフォーカスを持っている場合のみ
+  機能する**。書籍を開いた直後、コンテンツ内で一度もクリックしていない状態では矢印キーは
+  無視される。コンテンツペイン内で一度クリックするとフォーカスが確立し、以降は前面切り替え
+  を挟んでも維持される（sticky）。フォーカス確立後は scan code・仮想キーコードのどちらの
+  矢印キー送出でも機能する（詳細は `window_controller_win.send_key` の docstring 参照）。
+  縦書き右綴じでの物理キー対応 **Left=次ページ、Right=前ページ** を実機で確認し、
+  `key_codes_for` の VERTICAL 反転ロジックと一致することを確認した。
+- 運用上の注意: Windows では `--turn click` が最も確実。`--turn key` を使う場合は、
+  実行前に一度コンテンツ内をクリックしてフォーカスを確立しておく（詳細は
+  `docs/operations/setup-and-usage.md` 「Windows (Kindle for PC)」節）。
+
+### エンドツーエンド
+
+`calibrate` → `run --mode vertical --turn key --max-pages 3` で 3 ページの検索可能 PDF
+（画像 + 日本語テキスト層）を生成できることを確認した。本文ページの抽出文字数は
+1358 文字・1255 文字で読み順も正しく、ページごとに異なる画像（ページ送りが機能している
+証跡）だった。`--turn click` バリアントでも同様に有効な PDF を生成できた。OCR エンジン側の
+検証詳細（winocr/yomitoku）は ADR-011 参照。
+
 ## 例外
 
-- ALT タップによる前面化の実効性・DWM 拡張フレーム境界の実測一致は実機検証対象
-  （feature spec チェックリスト参照）。
-- Windows 側の実機（Kindle for PC 2.7.1・150% スケーリング環境等）での座標一致検証は未実施。
+- DWM 拡張フレーム境界は 100% スケーリング環境で画素単位一致を確認済み。150% 等の高 DPI
+  スケーリング環境での座標一致検証は未実施。
+- Windows 側の実機検証は Microsoft Store 版 "Amazon Kindle: Reading App" 1.0.18632 と
+  Kindle for PC 2.7.1 で実施済み（上記「実機検証結果」節）。他バージョン・他 Windows
+  ビルドでの動作は未検証。
 
 ## 参考資料
 

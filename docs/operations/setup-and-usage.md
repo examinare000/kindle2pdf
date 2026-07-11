@@ -118,9 +118,11 @@ uv run kindle2pdf compact output/book.pdf --jpeg-quality 70 --max-width 800
 | 途中で落ちた | クラッシュ・中断 | 同じ `--output-dir`・同じ書名で再実行し追記再開（起動時に PDF とチェックポイントを突合）。完了済みの本はチェックポイントが自動削除されるため新規扱い |
 | 縦書きで抽出テキストの順序が乱れる | OCR 語順 / mode 指定誤り | 本アプリは読み順ソート済み（右列→左列→列内上→下）。乱れる場合は `--mode vertical` を確認 |
 | `--mode vertical` で ImportError（ocrmac） | macOS Sonoma 未満（LiveText 非対応） | 縦書き OCR は macOS Sonoma 以降必須。OS をアップデートするか、該当書籍は `--mode horizontal` で読み込み |
-| （Windows）Kindle for PC のウィンドウが見つからない（`activate()` で RuntimeError） | プロセス名が既定の `kindle.exe` と異なる、または Kindle for PC が起動していない | Kindle for PC を起動してから再実行。実行ファイル名が異なる場合は既定の `exe_names` と一致するか確認（実機検証対象） |
+| （Windows）Kindle アプリのウィンドウが見つからない（`activate()` で RuntimeError） | Kindle アプリ（レガシー版/Store 版いずれも既定の `exe_names=("kindle.exe",)` で検出可能、実機検証済み）が起動していない | Kindle アプリを起動してから再実行 |
 | （Windows）winocr で日本語が認識されない/言語パック関連のエラー | 日本語 OCR 言語パック未導入 | §7.2 の手順で確認し、未導入なら管理者権限の PowerShell で `Add-WindowsCapability -Online -Name "Language.OCR~~~ja-JP~0.0.1.0"` を実行 |
 | （Windows）`--mode vertical` で「yomitoku が未インストール」エラー | `vertical-win` extra を sync していない | `uv sync --extra vertical-win` を実行（torch 込みで数 GB のダウンロードが発生） |
+| （Windows）`--turn key` でページがめくれない | 書籍を開いた直後で、リーダーのコンテンツペインにキーボードフォーカスが確立していない（実機検証済み） | 本文領域を一度クリックしてフォーカスを確立してから実行するか、`--turn click` を使う（§7.4 参照） |
+| （Windows）出力ファイル名が `Kindle.pdf` になってしまう | `--title` 未指定時、ウィンドウタイトルが常に固定文字列「Kindle」のため（実機検証済み） | `run` 実行時に `--title "書名"` を明示指定する（§7.4 参照） |
 
 ## 7. Windows (Kindle for PC)
 
@@ -134,7 +136,7 @@ OS 間で使い回せない）。以下は Windows 固有の前提・セット�
 | OS | Windows 11 |
 | Python | 3.12 以上 |
 | パッケージ管理 | `uv` |
-| 対象アプリ | Kindle for PC 2.x（通常の Win32 ウィンドウ・Qt/webview 製。UWP/Store 版ではない） |
+| 対象アプリ | Kindle for PC（レガシー版 2.x）、または Microsoft Store 版 "Amazon Kindle: Reading App"。**両方とも `Kindle.exe` という名前の通常の Win32 トップレベルウィンドウ**であり、同一ロジックで検出できることを実機検証済み（ADR-010「実機検証結果」節。Store 版のインストール先は `C:\Program Files\WindowsApps\AMZNKindle.AmazonKindleReadingApp_...\KatxopoApp\Kindle.exe`） |
 
 ### 7.2 セットアップ
 
@@ -168,4 +170,41 @@ OS 間で使い回せない）。以下は Windows 固有の前提・セット�
 - 150% 等の DPI スケーリング環境でも、CLI 起動時に `bootstrap_platform()` が Per-Monitor-V2
   DPI awareness を設定するため、計測・キャプチャ・ウィンドウ矩形の基準はすべて物理 px で
   一致する。DPI awareness が未設定のままだと、スケーリングされた論理 px 値と物理 px 値が
-  ずれ、計測した座標とキャプチャ結果が食い違う。
+  ずれ、計測した座標とキャプチャ結果が食い違う（100% スケーリング環境では mss キャプチャが
+  DWM の可視フレームと画素単位で一致することを実機確認済み。150% 等の高 DPI スケーリング
+  環境での座標一致検証は未実施）。
+
+### 7.4 操作上の注意（実機検証済み、2026-07-12）
+
+Microsoft Store 版 "Amazon Kindle: Reading App" v1.0.18632 およびレガシー版
+Kindle for PC 2.7.1 に対する実機検証で判明した、Windows 特有の運用上の注意点。
+
+- **`--title` は事実上必須**: Windows 版 Kindle アプリのウィンドウタイトルは、ライブラリ
+  画面・リーダー画面を問わず常に固定文字列「Kindle」（アカウント名・書名は含まれない）。
+  `--title` を省略すると出力ファイル名が `Kindle.pdf` になってしまうため、`run` 実行時は
+  書名を明示指定する。
+- **`--turn key` を使う場合は、本文領域を一度クリックしてキーボードフォーカスを確立する**:
+  書籍を開いた直後はリーダーのコンテンツペインにキーボードフォーカスがなく、矢印キー送出が
+  無視される。コンテンツ内を一度クリックするとフォーカスが確立し、以降は前面切り替えを
+  挟んでも維持される（sticky）。最も確実なのは **`--turn click`**（フォーカス確立が不要で
+  無条件に機能する）。`--turn key` を使う場合は、`run` 実行前に本文領域を手動で一度
+  クリックしておく。
+- **yomitoku（縦書き OCR）は CPU で低速**: 実測で約 40 秒/ページ（初回はモデル初期化を
+  含み約 77 秒）。長編の縦書き書籍を CPU のみで処理する場合は所要時間を見込んでおく。
+
+### 7.5 実行例（end-to-end、実機で確認済み）
+
+```powershell
+# 1. Kindle アプリ（レガシー版 / Microsoft Store 版いずれも可）で対象書籍を開く
+# 2. 本文領域の座標を計測し、キャリブレーションを保存する
+uv run kindle2pdf calibrate --rect "100,100,1200,900"
+
+# 3a. --turn click（推奨・最も確実）: 本文左端付近の座標をクリック位置に指定
+uv run kindle2pdf run --mode vertical --turn click --click-point "150,500" --title "書名"
+
+# 3b. --turn key を使う場合は、実行前に本文領域を一度クリックしてフォーカスを確立してから
+uv run kindle2pdf run --mode vertical --turn key --title "書名"
+```
+
+いずれの方法でも、画像 + 日本語テキスト層を持つ検索可能 PDF が生成されることを
+3 ページの実行で確認済み（ページごとに異なる画像＝ページ送りが正しく機能している証跡）。
