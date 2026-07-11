@@ -26,6 +26,7 @@ class Checkpoint:
         self._pages_done = 0
         self._output_pdf: str | None = None
         self._last_page_sha: str | None = None
+        self._in_flight_sha: str | None = None
 
         # Load existing checkpoint if file exists
         if self.path.exists():
@@ -43,6 +44,9 @@ class Checkpoint:
         self._pages_done = data["pages_done"]
         self._output_pdf = data["output_pdf"]
         self._last_page_sha = data["last_page_sha"]
+        # Legacy checkpoint files (written before the in_flight marker was
+        # introduced) lack this key entirely; treat that as "no marker".
+        self._in_flight_sha = data.get("in_flight_sha")
 
     def pages_done(self) -> int:
         """Get number of pages processed.
@@ -68,12 +72,27 @@ class Checkpoint:
         """
         return self._last_page_sha
 
+    def in_flight_sha(self) -> str | None:
+        """Get the SHA of the page currently mid-commit (turn_page issued but
+        not yet followed by a successful record()), or None if none pending.
+
+        Used on startup to detect a crash that happened after turn_page() was
+        issued but before OCR/PDF-append/record() completed -- see
+        mark_in_flight().
+
+        Returns:
+            SHA hash string of the in-flight page, or None if not set.
+        """
+        return self._in_flight_sha
+
     def record(
         self, page_number: int, output_pdf: str, last_page_sha: str
     ) -> None:
         """Record checkpoint state and persist to file.
 
-        Updates internal state and performs atomic write to JSON file.
+        Updates internal state and performs atomic write to JSON file. This
+        marks the page as safely committed, so any in_flight marker set by a
+        preceding mark_in_flight() call is cleared.
         On error, temporary files are cleaned up to prevent corruption.
 
         Args:
@@ -81,17 +100,58 @@ class Checkpoint:
             output_pdf: Path to output PDF file.
             last_page_sha: SHA hash of last page image.
         """
-        # Update internal state
         self._pages_done = page_number
         self._output_pdf = output_pdf
         self._last_page_sha = last_page_sha
+        self._in_flight_sha = None
+        self._persist()
 
-        # Build JSON structure
+    def mark_in_flight(self, sha: str) -> None:
+        """Persist a marker that a page-turn has been issued for `sha` ahead
+        of OCR/PDF-append/record() completing (Track B lookahead: turn_page()
+        fires immediately after capture so the Kindle turn animation overlaps
+        with OCR/encode work). If the process crashes before record() runs,
+        the next startup can detect this via in_flight_sha() and warn.
+
+        Args:
+            sha: SHA hash of the page image whose commit is now in flight.
+        """
+        self._in_flight_sha = sha
+        self._persist()
+
+    def clear(self) -> None:
+        """Clear checkpoint state and delete checkpoint file.
+
+        Resets internal state (including any in_flight marker) to initial
+        values and removes the checkpoint file if it exists. Safe to call
+        when file doesn't exist.
+        """
+        # Reset internal state
+        self._pages_done = 0
+        self._output_pdf = None
+        self._last_page_sha = None
+        self._in_flight_sha = None
+
+        # Delete file if it exists
+        if self.path.exists():
+            self.path.unlink()
+
+    def _persist(self) -> None:
+        """Atomically write current in-memory state to the checkpoint file.
+
+        Uses a temp-file-then-os.replace pattern so a crash mid-write never
+        leaves a corrupted checkpoint file. in_flight_sha is omitted from the
+        JSON when unset, keeping the on-disk shape unchanged (and the
+        existing 3-key JSON structure test valid) for the common case where
+        no page-turn is currently in flight.
+        """
         data = {
             "pages_done": self._pages_done,
             "output_pdf": self._output_pdf,
             "last_page_sha": self._last_page_sha,
         }
+        if self._in_flight_sha is not None:
+            data["in_flight_sha"] = self._in_flight_sha
 
         # Atomic write: temp file then replace
         # Use same directory as target to ensure os.replace is atomic
@@ -115,18 +175,3 @@ class Checkpoint:
             if tmp_path is not None and os.path.exists(tmp_path):
                 os.unlink(tmp_path)
             raise
-
-    def clear(self) -> None:
-        """Clear checkpoint state and delete checkpoint file.
-
-        Resets internal state to initial values and removes the checkpoint file
-        if it exists. Safe to call when file doesn't exist.
-        """
-        # Reset internal state
-        self._pages_done = 0
-        self._output_pdf = None
-        self._last_page_sha = None
-
-        # Delete file if it exists
-        if self.path.exists():
-            self.path.unlink()

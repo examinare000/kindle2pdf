@@ -1,7 +1,8 @@
 # ADR-005: キャプチャは Kindle for Mac の画面取込 + キー/クリック送り
 
-- ステータス: 採用済み
+- ステータス: 一部置換（キャプチャ方式は ADR-007 参照、ページ送り方式は有効）
 - 日付: 2026-07-02
+- 置換: ADR-007（キャプチャ実装を screencapture subprocess から Quartz ネイティブへ）
 
 ## 背景
 Kindle コンテンツを画像化する手段を決める。対象は「自分が所有する書籍の私的複製」。
@@ -23,6 +24,7 @@ Kindle コンテンツを画像化する手段を決める。対象は「自分�
   座標指定で対応可能。
 
 ## 結果（影響）
-- `ScreenCapturer`（`screencapture -R`）と `WindowController`（`osascript`/`cliclick`）を実装。
+- `ScreenCapturer`（Quartz ネイティブ・詳細は ADR-007）と `WindowController`（`osascript`/`cliclick`）を実装。
+  ページ送り手段（キー/クリック送出）の設計はこの ADR で確定。
 - 画面収録・アクセシビリティの TCC 許可が前提（`operations/setup-and-usage.md` で案内）。
 - 本アプリは表示画面のキャプチャのみを行い、DRM 解除は行わない。

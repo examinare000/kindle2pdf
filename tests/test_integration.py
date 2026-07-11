@@ -29,7 +29,12 @@ from kindle2pdf.pdf_writer import PdfWriter
 class FakeKindle:
     """Models a Kindle window: capture() returns the current page image; the
     page only advances when turn_page() is called (clamped to the last page,
-    so the final page keeps showing -> natural terminal detection)."""
+    so the final page keeps showing -> natural terminal detection).
+
+    Also stands in for the window-control side of the focus-guard contract:
+    always reports itself as frontmost, since this test exercises the
+    steady-state pipeline, not focus-loss recovery (covered in
+    tests/test_orchestrator.py)."""
 
     def __init__(self, pages: list[Image.Image]) -> None:
         self._pages = pages
@@ -38,8 +43,20 @@ class FakeKindle:
     def capture(self, region: ScreenRegion) -> Image.Image:
         return self._pages[min(self._index, len(self._pages) - 1)]
 
-    def turn_page(self, method, direction, click_point) -> None:
+    def turn_page(self, method, direction, mode, click_point) -> None:
         self._index += 1
+
+    def is_frontmost(self) -> bool:
+        return True
+
+    def ensure_frontmost(self) -> bool:
+        return True
+
+    def activate(self) -> None:
+        pass
+
+    def park_cursor(self, region: ScreenRegion) -> None:
+        pass
 
 
 def test_end_to_end_produces_searchable_pdf_and_clears_checkpoint(tmp_path):
@@ -75,6 +92,12 @@ def test_end_to_end_produces_searchable_pdf_and_clears_checkpoint(tmp_path):
         output_dir=str(tmp_path),
         max_pages=10,
         stop_after=2,
+        # This test verifies searchable-text/checkpoint-clear behavior, not
+        # the colophon-drop feature (covered in test_orchestrator.py); with
+        # the new drop_last_page=True default, this run's natural
+        # termination would otherwise drop page 3, breaking the page_count
+        # assertion below for a reason unrelated to what this test checks.
+        drop_last_page=False,
     )
 
     orchestrator.run(config)
@@ -89,5 +112,10 @@ def test_end_to_end_produces_searchable_pdf_and_clears_checkpoint(tmp_path):
         doc.close()
 
     # The completed book cleared its checkpoint (fresh Checkpoint reads zero).
-    assert Checkpoint(checkpoint_path).pages_done() == 0
+    # This also covers Track B's page-turn lookahead (mark_in_flight() before
+    # turn_page(), record() after add_page()): a normal run must not leave
+    # the in_flight marker dangling once every page is safely committed.
+    final_checkpoint = Checkpoint(checkpoint_path)
+    assert final_checkpoint.pages_done() == 0
+    assert final_checkpoint.in_flight_sha() is None
     assert not checkpoint_path.exists()

@@ -107,3 +107,8 @@ class RunConfig:
     diff_threshold: float = 0.02
     ocr: str = "apple"
     optimize: OptimizeConfig = field(default_factory=OptimizeConfig)
+    focus_timeout_seconds: float = 60.0
+    # 書籍末尾の奥付ページをスキャン後に破棄するか（既定で破棄）。奥付は本文で
+    # はなく読了後は不要なため、自然終了（end-of-book 検出）到達時のみ最終
+    # ページを1枚破棄する。max_pages 打ち切りでは奥付未到達のため対象外。
+    drop_last_page: bool = True

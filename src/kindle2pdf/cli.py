@@ -6,6 +6,7 @@ into two user-facing commands: `calibrate` (record the Kindle window's
 capture region) and `run` (drive the capture -> OCR -> PDF pipeline).
 """
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -27,7 +28,7 @@ from kindle2pdf.models import (
 from kindle2pdf.ocr.apple_vision import AppleVisionEngine
 from kindle2pdf.orchestrator import Orchestrator
 from kindle2pdf.page_detector import PageDetector
-from kindle2pdf.pdf_writer import PdfWriter
+from kindle2pdf.pdf_writer import PdfWriter, compact_pdf
 from kindle2pdf.screen_capturer import ScreenCapturer
 from kindle2pdf.window_controller import WindowController
 
@@ -162,7 +163,7 @@ def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
     "--mode",
     type=click.Choice([m.value for m in PageMode]),
     required=True,
-    help="ページ方向（縦書き/横書き）。",
+    help="書籍の綴じ方向（vertical=右綴じ縦書き・次ページ=左矢印 / horizontal=左綴じ横書き・次ページ=右矢印）。OCR エンジン（vertical=LiveText（macOS Sonoma以降）/ horizontal=Vision）と物理キー送り方向も自動決定する。",
 )
 @click.option(
     "--turn",
@@ -177,7 +178,7 @@ def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
     type=click.Choice([d.value for d in TurnDirection]),
     default=TurnDirection.NEXT.value,
     show_default=True,
-    help="ページめくり方向。",
+    help="ページめくり論理方向（next=読み進める / prev=読み戻す）。物理矢印キーは --mode が自動決定する。",
 )
 @click.option(
     "--click-point",
@@ -214,10 +215,19 @@ def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
     type=click.FloatRange(0, 1),
     default=0.02,
     show_default=True,
-    help="ページ差分判定のしきい値（0.0-1.0）。",
+    help="ページ差分判定のしきい値（0.0-1.0、タイル最大差分比率）。",
 )
 @click.option("--ocr", default="apple", show_default=True, help="使用するOCRエンジン。")
-@click.option("--optimize", is_flag=True, default=False, help="画像最適化を有効にする。")
+@click.option(
+    "--optimize/--no-optimize",
+    default=True,
+    show_default=True,
+    help=(
+        "画像最適化（JPEG圧縮）を行うかどうか。テキストは透明レイヤーで検索可能なため、"
+        "表示画像はデフォルトでJPEG圧縮しPDFの肥大化を防ぐ。"
+        "ロスレスPNGで保存したい場合は --no-optimize を指定する。"
+    ),
+)
 @click.option(
     "--max-width",
     type=click.IntRange(min=1),
@@ -231,6 +241,19 @@ def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
     default=80,
     show_default=True,
     help="最適化時のJPEG品質（1-100）。",
+)
+@click.option(
+    "--focus-timeout",
+    type=click.FloatRange(min=0, min_open=True),
+    default=60.0,
+    show_default=True,
+    help="Kindleウィンドウがフォアグラウンドに復帰するまで待つ最大秒数。超過すると中断する。",
+)
+@click.option(
+    "--drop-last-page/--keep-last-page",
+    default=True,
+    show_default=True,
+    help="書籍末尾の奥付ページをスキャン後に破棄する。奥付が無い書籍や部分スキャンでは --keep-last-page を指定する。",
 )
 @click.option(
     "--config",
@@ -255,6 +278,8 @@ def run(
     max_width: int | None,
     grayscale: bool,
     jpeg_quality: int,
+    focus_timeout: float,
+    drop_last_page: bool,
     config: Path,
 ) -> None:
     """キャリブレーション済みのKindleウィンドウをキャプチャしてPDFを生成する。"""
@@ -304,6 +329,8 @@ def run(
         diff_threshold=diff_threshold,
         ocr=ocr,
         optimize=optimize_config,
+        focus_timeout_seconds=focus_timeout,
+        drop_last_page=drop_last_page,
     )
 
     output_dir_path = Path(output_dir)
@@ -334,13 +361,102 @@ def run(
 
     try:
         orchestrator.run(run_config)
-    except (RuntimeError, subprocess.CalledProcessError) as e:
-        # Surface pipeline failures (zero pages, or screencapture/osascript
-        # exiting non-zero) as clean CLI errors rather than raw tracebacks,
-        # matching the error style used elsewhere in this command.
+    except (RuntimeError, subprocess.CalledProcessError, ValueError) as e:
+        # Surface pipeline failures (Quartz capture failures, calibration stale,
+        # zero pages, or subprocess exiting non-zero) as clean CLI errors rather
+        # than raw tracebacks, matching the error style used elsewhere in this
+        # command.
         raise click.ClickException(str(e)) from e
     finally:
         # Release the PDF document handle even if the run raised mid-way.
         pdf_writer.close()
 
     click.echo(f"完了しました: {output_pdf}")
+
+
+@cli.command()
+@click.argument(
+    "input_path",
+    metavar="INPUT",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+)
+@click.option(
+    "--output",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="出力先PDFパス（省略時は入力ファイルを in-place で置き換える）。",
+)
+@click.option(
+    "--jpeg-quality",
+    type=click.IntRange(1, 100),
+    default=80,
+    show_default=True,
+    help="再エンコード時のJPEG品質（1-100）。",
+)
+@click.option(
+    "--grayscale/--no-grayscale",
+    default=False,
+    show_default=True,
+    help="再エンコード時にグレースケール化する。",
+)
+@click.option(
+    "--max-width",
+    type=click.IntRange(min=1),
+    default=None,
+    help="再エンコード時の最大幅（px）。",
+)
+@click.option(
+    "--recompress/--no-recompress",
+    default=True,
+    show_default=True,
+    help="画像をJPEG再エンコードする（無効時はゴミ除去のみ）。",
+)
+def compact(
+    input_path: Path,
+    output: Path | None,
+    jpeg_quality: int,
+    grayscale: bool,
+    max_width: int | None,
+    recompress: bool,
+) -> None:
+    """既存のPDFをKindleから再取得せずに圧縮する（ゴミ除去 + 任意で画像再エンコード）。"""
+    # PyMuPDF cannot save back onto a document's open path non-incrementally,
+    # so --output must differ from input_path. In-place compaction uses a tmp
+    # file + atomic replacement instead.
+    if output is not None and input_path.resolve() == output.resolve():
+        raise click.ClickException(
+            "--output には入力と異なるパスを指定してください（in-place 圧縮は --output を省略してください）。"
+        )
+
+    original_size = input_path.stat().st_size
+
+    in_place = output is None
+    target: Path = (
+        input_path.with_name(input_path.name + ".tmp") if output is None else output
+    )
+
+    optimize_config = OptimizeConfig(
+        enabled=recompress,
+        max_width=max_width,
+        grayscale=grayscale,
+        jpeg_quality=jpeg_quality,
+    )
+
+    try:
+        compact_pdf(input_path, target, recompress, optimize_config)
+    except Exception as e:
+        # Surface unexpected compact_pdf failures (e.g., corrupted PDF, I/O errors,
+        # PyMuPDF exceptions) as clean CLI errors rather than raw tracebacks,
+        # matching the error handling pattern used in the run command.
+        raise click.ClickException(f"PDF 圧縮に失敗しました: {e}") from e
+
+    if in_place:
+        os.replace(target, input_path)
+        result_path = input_path
+    else:
+        result_path = target
+
+    new_size = result_path.stat().st_size
+    click.echo(
+        f"{original_size / 1024 / 1024:.1f}MB -> {new_size / 1024 / 1024:.1f}MB"
+    )

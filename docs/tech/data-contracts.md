@@ -1,7 +1,7 @@
 # 技術文書: データ契約・座標系・永続化スキーマ
 
 - 対象読者: 開発者・AI エージェント
-- 最終更新日: 2026-07-06
+- 最終更新日: 2026-07-07
 
 本書はモジュール間で共有する**型（データ契約）**、**座標系規約**、
 **永続化ファイルのスキーマ**の正本。各設計書はここで定義した名称・規約を参照する。
@@ -18,8 +18,9 @@
 
 ### Retina（backing scale）の扱い
 - キャリブレーションで測る領域は **pt**（`Cmd+Shift+4` が報告する値）。
-- `ScreenCapturer` が返す画像の実寸は **px**。Retina では `px = pt × backing_scale`（2 倍等）。
+- Quartz `CGDisplayCreateImageForRect` が返す画像の実寸は **px**。Retina では `px = pt × backing_scale`（2 倍等）。
   backing_scale は仮定せず、`backing_scale = image_px_width / region_pt_width` として実測から導く。
+  Quartz が返す pixel 寸法が実際の backing scale を反映している（OS が自動的に対応）。
 - **PDF ページサイズは pt（= キャリブレーション領域の pt 寸法）で作る**。これにより
   backing scale の異なる書籍間でもページの物理寸法が一貫し、非現実的な巨大ページを防ぐ。
 
@@ -27,7 +28,7 @@
 | 外部系 | 変換責務 |
 |--------|----------|
 | `ocrmac` の bbox（正規化 0〜1・左下原点） | `ocr/apple_vision.py` が `Rect`（px・左上原点）へ変換 |
-| `screencapture -R` の領域 | `screen_capturer.py` が `ScreenRegion`(pt) から組み立て |
+| Quartz `CGDisplayCreateImageForRect` | `screen_capturer.py` が `ScreenRegion`(pt・グローバル) をディスプレイローカル矩形に変換し、raw BGRA ピクセル列を PIL RGB に変換 |
 | PDF ページ（pt・左上原点） | `pdf_writer.py` が「OCR 画像 px → ページ pt」の倍率で bbox を配置 |
 
 ### テキスト層の座標写像（確定仕様）
@@ -71,10 +72,10 @@
 ### OcrWord / OcrResult
 | 型 | フィールド | 説明 |
 |----|-----------|------|
-| OcrWord | text: str | 認識テキスト（語/行単位） |
-| OcrWord | bbox: Rect | 画像ピクセル座標・左上原点 |
-| OcrWord | confidence: float | 信頼度（0.0〜1.0） |
-| OcrResult | words: list[OcrWord] | 認識語（**読み順にソート済み**。§縦書き参照） |
+| OcrWord | text: str | 認識テキスト。HORIZONTAL では語/行単位、VERTICAL（LiveText）では 1 列分の文字群 |
+| OcrWord | bbox: Rect | 画像ピクセル座標・左上原点。VERTICAL では列（縦長 bbox） |
+| OcrWord | confidence: float | 信頼度（0.0〜1.0）。VERTICAL（LiveText）では常に 1.0 |
+| OcrResult | words: list[OcrWord] | 認識語（**読み順にソート済み**：HORIZONTAL は上→下・左→右、VERTICAL は右列→左列→列内上→下） |
 | OcrResult | full_text（導出） | words のテキストを改行連結した全文 |
 
 ### OptimizeConfig
@@ -88,18 +89,19 @@
 ### RunConfig
 | フィールド | 型 | 既定 | 説明 |
 |-----------|----|------|------|
-| mode | PageMode | （必須） | 縦/横 |
-| turn_method | TurnMethod | key | 送り手段 |
-| turn_direction | TurnDirection | next | 送り方向 |
+| mode | PageMode | （必須） | 書籍の綴じ方向（VERTICAL=右綴じ縦書き / HORIZONTAL=左綴じ横書き）。OCR バックエンド と物理キーコードも mode が決定する |
+| turn_method | TurnMethod | key | ページ送り手段 |
+| turn_direction | TurnDirection | next | ページ送り**論理方向**（next=読み進める / prev=読み戻す）。物理矢印キーは mode が自動決定（VERTICAL では next=左矢印、HORIZONTAL では next=右矢印） |
 | click_point | (int,int) \| null | null | `turn_method=click` 時の送りクリック座標（pt・グローバル）。click 指定時は必須 |
 | title | str \| null | null | 書名（PDF メタ・ファイル名） |
 | author | str \| null | null | 著者（PDF メタ） |
 | output_dir | str | ./output | 出力先 |
 | max_pages | int(≥1) | 999 | 上限安全弁（**累積ページで判定**。§Orchestrator） |
 | stop_after | int(≥1) | 2 | 同一ページが連続この回数で終端確定（fail-safe に 2） |
-| diff_threshold | float(0〜1) | 0.02 | 同一ページ判定の差分比率しきい値 |
+| diff_threshold | float(0〜1) | 0.02 | 同一ページ判定のタイル最大差分比率のしきい値。余白の大きいページでの本文変化の希釈を排除（ADR-009） |
 | ocr | str | apple | OCR エンジン識別子 |
 | optimize | OptimizeConfig | 無効 | 画像最適化設定 |
+| focus_timeout_seconds | float(>0) | 60.0 | Kindle が前面に復帰するまで待つ最大秒数。超過すると中止し checkpoint を保持（再実行で追記再開） |
 
 ## 3. 永続化スキーマ
 
@@ -127,10 +129,16 @@
 | pages_done | int | 追記済みページ数（再開位置） |
 | output_pdf | str | 出力 PDF パス |
 | last_page_sha | str \| null | 最後に追記したキャプチャ画像の SHA-256（再開時の最終ページ二重追記防止用） |
+| in_flight_sha | str \| null（省略可） | 進行中ページの SHA-256。mark_in_flight() で設定、record() で消去。turn_page() 後クラッシュ検出用。未設定時は JSON から省略（旧形式ファイルとの互換性） |
 
-最小例:
+最小例（新規実行時）:
 ```json
 { "pages_done": 42, "output_pdf": "output/book.pdf", "last_page_sha": "9f8e..." }
+```
+
+クラッシュ中の例（in_flight マーカがある）:
+```json
+{ "pages_done": 42, "output_pdf": "output/book.pdf", "last_page_sha": "9f8e...", "in_flight_sha": "a1b2..." }
 ```
 
 ## 4. 出力ファイル規約

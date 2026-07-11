@@ -1,7 +1,7 @@
 # 運用文書: セットアップ・利用手順・トラブルシューティング
 
 - 対象読者: 本アプリの利用者（開発者本人）
-- 最終更新日: 2026-07-06
+- 最終更新日: 2026-07-07
 - 関連: `../prd/kindle2pdf-prd.md` / `../design/pipeline-and-states.md`
 
 > 本アプリは**自分が所有する書籍を私的利用目的でアーカイブ**するためのもの。
@@ -42,26 +42,57 @@
 | 1 | Kindle for Mac で対象書籍を開く | フルスクリーン/イマーシブ表示で UI を減らすと綺麗に取れる |
 | 2 | 本文領域の座標を確認 | `Cmd+Shift+4` でドラッグ中に表示される「左上 x,y」と「幅×高さ」を控える |
 | 3 | キャリブレーション | `uv run kindle2pdf calibrate --rect "x,y,w,h"`（必要に応じ `--display`）で矩形を保存 |
-| 4 | 自動処理 | `uv run kindle2pdf run --mode vertical --title "書名"` 等で開始。縦/横は書籍に合わせる |
-| 5 | 完了確認 | `output/<書名>.pdf` を PDF ビューアで開き、日本語検索・選択を確認 |
+| 4 | 自動処理 | `uv run kindle2pdf run --mode vertical --title "書名"` 等で開始。書籍の綴じ方向（縦書き=vertical / 横書き=horizontal）に合わせる。**vertical 指定時は macOS Sonoma 以降必須** |
+| 5 | 完了確認 | `output/<書名>.pdf` を PDF ビューアで開き、日本語（縦書き含む）検索・選択を確認 |
 
 ### 主なオプション（run）
 | オプション | 意味 |
 |-----------|------|
-| `--mode vertical|horizontal` | 縦書き/横書き |
-| `--turn key|click` / `--turn-direction next|prev` | 送り手段・方向 |
+| `--mode vertical|horizontal` | 書籍の綴じ方向（vertical=右綴じ縦書き、`--turn-direction next` で左矢印を自動選択・macOS Sonoma以降必須 / horizontal=左綴じ横書き、次で右矢印）。OCR エンジンも自動決定（vertical=LiveText / horizontal=Vision） |
+| `--turn key|click` / `--turn-direction next|prev` | ページ送り手段・論理方向（next=読み進める、prev=読み戻す。物理矢印キーは mode が自動決定） |
 | `--click-point x,y` | クリック送りの座標（pt・グローバル）。`--turn click` 時は必須 |
 | `--stop-after` / `--diff-threshold` | 終端の連続一致回数（既定 2）／同一判定の差分しきい値（既定 0.02） |
+| `--focus-timeout` | フォーカス喪失時の自動復帰待機時間（秒、既定 60）。タイムアウト超過で中止（checkpoint 保持、再実行で追記再開） |
 | `--title` / `--author` | PDF メタ・ファイル名（省略時はウィンドウから取得を試行、失敗時は `book`） |
 | `--output-dir` | 出力先（既定 `./output`） |
 | `--max-pages` | 上限安全弁（累積、既定 999） |
 | `--optimize` / `--max-width` / `--grayscale` / `--jpeg-quality` | 画像最適化（未指定時はロスレスで原本忠実） |
+| `--drop-last-page` / `--keep-last-page` | 書籍末尾の奥付ページをスキャン後に破棄（既定：破棄。奥付が無い書籍/部分スキャンでは `--keep-last-page`）。end-of-book 自然終了到達時のみ発火し、`--max-pages` 打ち切りでは無効 |
+
+### compact コマンド（既存 PDF の圧縮）
+
+既存の PDF を Kindle から再取得することなく、ゴミ除去と画像再エンコードで圧縮する。
+用途: 以前に `run` で生成した PDF をサイズ削減したい場合に有用。
+
+**基本用法:**
+```bash
+uv run kindle2pdf compact <入力PDF>
+```
+
+**主なオプション:**
+| オプション | 意味 |
+|-----------|------|
+| `--output` | 出力先 PDF パス。省略時は in-place（入力ファイルを上書き）。**入力と同じパスは指定不可** |
+| `--recompress / --no-recompress` | 画像を JPEG 再エンコードするか（既定: --recompress、有効時は画像圧縮+カラー/グレースケール変換） |
+| `--jpeg-quality` | 再エンコード時の JPEG 品質 1-100（既定 80） |
+| `--grayscale` | 再エンコード時にグレースケール化する（カラーは既定） |
+| `--max-width` | 再エンコード時の最大幅（px）。省略時は元のサイズを保持 |
+
+**実行例:** 1476MB の PDF を 59MB に圧縮
+```bash
+uv run kindle2pdf compact output/book.pdf --jpeg-quality 70 --max-width 800
+```
+
+**注意:**
+- `--output` に入力と同じパスを指定すると、エラーメッセージが表示される。in-place 圧縮は `--output` を省略することで実行する。
+- 圧縮開始前に元ファイルのバックアップを作成するか、`--output` で新規ファイルを指定することを推奨する。
 
 ## 5. 運用上の注意
 
-- 実行中は Kindle を**前面のまま放置**する。前面喪失や想定外ダイアログの**自動検知（一時停止・警告）は
-  現バージョン未実装**（将来拡張。`../design/pipeline-and-states.md` §6）のため、実行中に他アプリを
-  操作すると誤キャプチャ・誤送りの原因になる。
+- 実行中は Kindle を**前面のまま放置**するのが望ましい。前面喪失は自動検知・一時停止・自動復帰する
+  ようになった（`../design/pipeline-and-states.md` §6、ADR-008）。ユーザーが意図的に他アプリを
+  使う場合は受動ポーリング（activate 呼ばない）で待機し、focus が戻るまで自動再開待ち。タイムアウト
+  は `--focus-timeout`（既定 60 秒）で調整可能。ダイアログ検知は未実装（将来拡張）。
 - `calibrate` 後は Kindle ウィンドウを**移動・リサイズしない**（矩形がずれる）。
 - 想定外動作時は `Ctrl+C` で停止。**同じ `--output-dir`・同じ書名**で再実行すると
   **チェックポイントから追記再開**される（チェックポイントは書名ごとに管理）。
@@ -77,11 +108,13 @@
 
 | 症状 | 原因の候補 | 対処 |
 |------|-----------|------|
+| 起動直後に osascript エラー -1728（`application "Kindle"を取り出すことはできません`） | Kindle アプリのバンドル名差異（新: `Amazon Kindle.app` / 旧: `Kindle.app`） | v0.2.2 以降は両名を順に試すため自動解決。旧版で発生する場合はアプリの再インストールを確認 |
 | キャプチャが真っ黒/空 | 画面収録の権限未許可 | 実行元に画面収録を許可し再起動 |
 | ページが送られない | アクセシビリティ未許可 / `cliclick` 未導入 | 権限付与、`brew install cliclick` |
-| すぐ終端して数ページで止まる | 差分が小さく同一と誤判定 | 連続一致閾値を上げる、矩形を本文中心に絞る |
+| すぐ終端して数ページで止まる | （修正済み）フォーカス喪失・オーバーレイ起因の送り空振り。または差分が小さく同一と誤判定 | Kindle が前面か確認（自動復帰するようになった）、また必要なら連続一致閾値を上げる、矩形を本文中心に絞る |
 | いつまでも止まらない | 終端が検出できない | `--max-pages` を設定（安全弁） |
-| PDF で文字検索できない | テキスト層の挿入不備 | フォント/挿入方式を見直す（設計: `PdfWriter`） |
+| PDF で文字検索できない（特に縦書き） | テキスト層の挿入不備 / 旧版での縦書き未対応 | v0.2.3 以降では vertical モードで LiveText 使用。旧版(≤0.2.2)で生成した縦書き PDF は検索不可（Vision は縦書き非対応）→ v0.2.3 以降で再生成 |
 | テキスト位置が本文とズレる | px→pt 倍率の不整合（キャプチャ px と領域 pt の対応） | 領域が正しいか確認（テキスト層は OCR 画像 px → ページ pt 倍率で配置） |
 | 途中で落ちた | クラッシュ・中断 | 同じ `--output-dir`・同じ書名で再実行し追記再開（起動時に PDF とチェックポイントを突合）。完了済みの本はチェックポイントが自動削除されるため新規扱い |
-| 縦書きで抽出テキストの順序が乱れる | OCR 語順 | 本アプリは読み順ソート済み。乱れる場合は縦/横モード指定を確認 |
+| 縦書きで抽出テキストの順序が乱れる | OCR 語順 / mode 指定誤り | 本アプリは読み順ソート済み（右列→左列→列内上→下）。乱れる場合は `--mode vertical` を確認 |
+| `--mode vertical` で ImportError（ocrmac） | macOS Sonoma 未満（LiveText 非対応） | 縦書き OCR は macOS Sonoma 以降必須。OS をアップデートするか、該当書籍は `--mode horizontal` で読み込み |
