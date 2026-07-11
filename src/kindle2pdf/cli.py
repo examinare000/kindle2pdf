@@ -331,7 +331,10 @@ def run(
             "--turn click を指定する場合は --click-point が必須です。"
         )
 
-    window = create_window_controller()
+    try:
+        window = create_window_controller()
+    except RuntimeError as e:
+        raise click.ClickException(str(e)) from e
 
     resolved_title = title
     if resolved_title is None:
@@ -388,7 +391,10 @@ def run(
     # second book into the same --output-dir does not inherit the first book's
     # resume state.
     checkpoint = Checkpoint(output_dir_path / f".{sanitized_title}.checkpoint.json")
-    capturer = create_capturer()
+    try:
+        capturer = create_capturer()
+    except RuntimeError as e:
+        raise click.ClickException(str(e)) from e
     detector = PageDetector(threshold=diff_threshold)
     optimizer = ImageOptimizer()
 

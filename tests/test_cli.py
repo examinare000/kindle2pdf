@@ -464,6 +464,84 @@ class TestRunCommandOcrPlatformDispatch:
         assert "windows" in result.output
 
 
+class TestRunCommandFactoryErrorHandling:
+    """create_window_controller()/create_capturer() RuntimeErrors (e.g. an
+    unsupported platform, per platform_factory.py) must surface as a clean
+    click.ClickException, not a raw traceback -- consistent with how
+    create_ocr_engine and window.activate() are already handled."""
+
+    def test_create_window_controller_runtime_error_becomes_clean_error(self, tmp_path):
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        mocks["window"].side_effect = RuntimeError(
+            "サポートされていないプラットフォームです: linux"
+        )
+        try:
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code != 0
+        # A bare (unwrapped) exception propagating through Click's CliRunner
+        # produces EMPTY output (no "Error: ..." line, no traceback text
+        # either) -- so asserting the absence of "Traceback"/"RuntimeError"
+        # would pass trivially whether or not the exception is wrapped.
+        # Asserting the friendly message text actually appears in the
+        # output is the only way to confirm click.ClickException wrapping
+        # (which renders "Error: {message}") really happened.
+        assert "サポートされていないプラットフォームです" in result.output
+        assert "Traceback" not in result.output
+
+    def test_create_capturer_runtime_error_becomes_clean_error(self, tmp_path):
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        mocks["capturer"].side_effect = RuntimeError(
+            "サポートされていないプラットフォームです: linux"
+        )
+        try:
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--title",
+                    "本",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code != 0
+        assert "サポートされていないプラットフォームです" in result.output
+        assert "Traceback" not in result.output
+
+
 def _patch_run_collaborators():
     """Patch every OS/OCR/PDF-touching collaborator that cli.run() wires up.
 
