@@ -514,6 +514,64 @@ class TestPdfWriterFinalizeCleanSave:
         )
 
 
+class TestPdfWriterDropLastPage:
+    """Tests for drop_last_page(): removes the physical last page in-memory,
+    persisted only once finalize() is subsequently called (see
+    Orchestrator.run(), which invokes this only on natural end-of-book)."""
+
+    def test_drop_last_page_reduces_in_memory_page_count(self, tmp_path) -> None:
+        """page_count() reflects the removal immediately, before finalize()."""
+        output_path = tmp_path / "book.pdf"
+        writer = PdfWriter(output_path)
+
+        for i in range(3):
+            writer.add_page(
+                image_bytes=_make_image_bytes(),
+                page_size_pt=(100.0, 100.0),
+                ocr_result=_make_ocr_result(text=f"ページ{i}"),
+                ocr_image_px_size=(100, 100),
+                mode=PageMode.HORIZONTAL,
+            )
+
+        writer.drop_last_page()
+
+        assert writer.page_count() == 2
+
+    def test_drop_last_page_persists_only_after_finalize(self, tmp_path) -> None:
+        """The removal is only durable once finalize() writes the clean save;
+        dropping the first two pages' text ("ページ0", "ページ1") must remain,
+        while the third page's ("ページ2") must be gone."""
+        output_path = tmp_path / "book.pdf"
+        writer = PdfWriter(output_path)
+
+        for i in range(3):
+            writer.add_page(
+                image_bytes=_make_image_bytes(),
+                page_size_pt=(100.0, 100.0),
+                ocr_result=_make_ocr_result(text=f"ページ{i}"),
+                ocr_image_px_size=(100, 100),
+                mode=PageMode.HORIZONTAL,
+            )
+
+        writer.drop_last_page()
+        writer.finalize(title=None, author=None)
+
+        doc = fitz.open(output_path)
+        assert doc.page_count == 2
+        assert "ページ0" in doc[0].get_text()
+        assert "ページ1" in doc[1].get_text()
+        doc.close()
+
+    def test_drop_last_page_on_empty_document_does_not_raise(self, tmp_path) -> None:
+        """Calling drop_last_page() before any add_page() must be a no-op."""
+        output_path = tmp_path / "book.pdf"
+        writer = PdfWriter(output_path)
+
+        writer.drop_last_page()
+
+        assert writer.page_count() == 0
+
+
 class TestPdfWriterZeroDimensionValidation:
     """Tests for validation of zero dimensions in OCR image size."""
 

@@ -124,6 +124,7 @@ class SpyPdf:
         )
         self.add_page_calls: list[tuple] = []
         self.finalize_calls: list[tuple] = []
+        self.drop_last_page_calls: int = 0
         self._call_log = call_log
 
     def add_page(
@@ -138,6 +139,14 @@ class SpyPdf:
 
     def page_count(self) -> int:
         return self._page_count
+
+    def drop_last_page(self) -> None:
+        # Deliberately not recorded to call_log: TestOrchestratorPageTurnLookaheadOrder's
+        # per-page commit-chunk assertions run before drop_last_page() would ever fire
+        # (it happens once, after the loop ends), so keeping it out avoids disturbing
+        # that ordering test's fixed chunk-size slicing.
+        self.drop_last_page_calls += 1
+        self._page_count -= 1
 
     def finalize(self, title, author) -> None:
         self.finalize_calls.append((title, author))
@@ -355,6 +364,84 @@ class TestOrchestratorTermination:
         # Three unique pages should be added before termination.
         assert len(pdf.add_page_calls) == 3
         assert pdf.finalize_calls == [("テスト書籍", "著者")]
+
+
+class TestOrchestratorDropLastPageOnNaturalEndOfBook:
+    """The book's final page (colophon/奥付) must be dropped exactly once,
+    but only when the run reached genuine end-of-book -- never on a
+    max_pages cutoff, never when config.drop_last_page is False, and never
+    when doing so would empty the PDF (page_count <= 1)."""
+
+    def test_natural_termination_drops_last_page_once(self) -> None:
+        # Three unique pages (3 identical frames each for two-stage
+        # re-validation), then the natural-termination repeat of the third.
+        frames = [
+            _solid((255, 0, 0)),
+            _solid((255, 0, 0)),
+            _solid((255, 0, 0)),
+            _solid((0, 255, 0)),
+            _solid((0, 255, 0)),
+            _solid((0, 255, 0)),
+            _solid((0, 0, 255)),
+            _solid((0, 0, 255)),
+            _solid((0, 0, 255)),
+        ]
+        capturer = SequenceCapturer(frames)
+        pdf = SpyPdf()
+        orchestrator = _make_orchestrator(capturer, pdf=pdf, max_stabilize_polls=1)
+        config = _make_config(stop_after=2, max_pages=999)
+
+        orchestrator.run(config)
+
+        assert len(pdf.add_page_calls) == 3
+        assert pdf.drop_last_page_calls == 1
+
+    def test_max_pages_cutoff_does_not_drop_last_page(self) -> None:
+        # InfiniteUniqueCapturer never naturally terminates, so hitting
+        # max_pages means end-of-book (and thus the colophon) was never
+        # reached -- the last captured page must be kept.
+        capturer = InfiniteUniqueCapturer()
+        pdf = SpyPdf()
+        orchestrator = _make_orchestrator(capturer, pdf=pdf)
+        config = _make_config(max_pages=5, stop_after=2)
+
+        orchestrator.run(config)
+
+        assert len(pdf.add_page_calls) == 5
+        assert pdf.drop_last_page_calls == 0
+
+    def test_drop_last_page_false_keeps_colophon_even_on_natural_end(self) -> None:
+        frames = [
+            _solid((255, 0, 0)),
+            _solid((255, 0, 0)),
+            _solid((255, 0, 0)),
+            _solid((0, 255, 0)),
+            _solid((0, 255, 0)),
+            _solid((0, 255, 0)),
+        ]
+        capturer = SequenceCapturer(frames)
+        pdf = SpyPdf()
+        orchestrator = _make_orchestrator(capturer, pdf=pdf, max_stabilize_polls=1)
+        config = _make_config(stop_after=2, max_pages=999, drop_last_page=False)
+
+        orchestrator.run(config)
+
+        assert pdf.drop_last_page_calls == 0
+
+    def test_single_page_natural_end_does_not_drop_to_avoid_empty_pdf(self) -> None:
+        # Every frame is identical: page 1 commits, then the streak of
+        # repeats naturally terminates the run with only 1 page total --
+        # dropping it would leave an empty PDF, so the guard must skip it.
+        frames = [_solid((5, 5, 5))] * 6
+        capturer = SequenceCapturer(frames)
+        pdf = SpyPdf()
+        orchestrator = _make_orchestrator(capturer, pdf=pdf, max_stabilize_polls=1)
+        config = _make_config(stop_after=2, max_pages=999)
+
+        orchestrator.run(config)
+
+        assert len(pdf.add_page_calls) == 1
+        assert pdf.drop_last_page_calls == 0
 
 
 class TestOrchestratorMaxPagesSafetyValve:
@@ -808,6 +895,41 @@ class TestOrchestratorResumeDuplicatePrevention:
         # added once, then repeated frames trigger stop_after.
         assert len(pdf.add_page_calls) == 1
         assert pdf.finalize_calls == [(config.title, config.author)]
+
+    def test_resume_at_true_end_of_book_does_not_readd_colophon(self) -> None:
+        """Regression: if the crash happened right at the genuine end of the
+        book (the last committed page, the colophon, is still on screen and
+        turn_page() is a no-op because there is nowhere further to turn),
+        the one-shot resume-dedup skip must not let the *next* identical
+        frame slip through as a "new" page. Before the fix, the dedup branch
+        cleared prev_sha but never set prev_settled, so the following
+        identical frame matched neither the (now-cleared) resume check nor
+        the (still-None) same-page check, and was wrongly re-added via
+        add_page(). The fix threads the resumed frame into prev_settled so
+        subsequent repeats are caught by the ordinary same-page/end-of-book
+        detection instead -- which also means the genuine colophon on disk
+        (page 3) is what gets dropped by the natural-end-of-book cleanup,
+        not a wrongly-appended duplicate."""
+        colophon = _solid((99, 99, 99))
+        capturer = SequenceCapturer([colophon] * 8)
+        checkpoint = SpyCheckpoint(
+            initial_pages_done=3, initial_sha=Orchestrator._sha_of(colophon)
+        )
+        pdf = SpyPdf(initial_page_count=3)
+        orchestrator = _make_orchestrator(
+            capturer, pdf=pdf, checkpoint=checkpoint, max_stabilize_polls=1
+        )
+        config = _make_config(stop_after=2, max_pages=999)
+
+        orchestrator.run(config)
+
+        # The colophon must never be re-added as a "new" page.
+        assert pdf.add_page_calls == []
+        # Natural end-of-book was reached, so the genuine on-disk colophon
+        # (page 3) is dropped, leaving 2 pages.
+        assert pdf.drop_last_page_calls == 1
+        assert pdf.page_count() == 2
+        assert pdf.finalize_calls != []
 
 
 class TestOrchestratorTwoStageRevalidation:

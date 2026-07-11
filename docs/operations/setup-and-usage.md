@@ -57,6 +57,7 @@
 | `--output-dir` | 出力先（既定 `./output`） |
 | `--max-pages` | 上限安全弁（累積、既定 999） |
 | `--optimize` / `--max-width` / `--grayscale` / `--jpeg-quality` | 画像最適化（未指定時はロスレスで原本忠実） |
+| `--drop-last-page` / `--keep-last-page` | 書籍末尾の奥付ページをスキャン後に破棄（既定：破棄。奥付が無い書籍/部分スキャンでは `--keep-last-page`）。end-of-book 自然終了到達時のみ発火し、`--max-pages` 打ち切りでは無効 |
 
 ### compact コマンド（既存 PDF の圧縮）
 

@@ -92,6 +92,12 @@ def test_end_to_end_produces_searchable_pdf_and_clears_checkpoint(tmp_path):
         output_dir=str(tmp_path),
         max_pages=10,
         stop_after=2,
+        # This test verifies searchable-text/checkpoint-clear behavior, not
+        # the colophon-drop feature (covered in test_orchestrator.py); with
+        # the new drop_last_page=True default, this run's natural
+        # termination would otherwise drop page 3, breaking the page_count
+        # assertion below for a reason unrelated to what this test checks.
+        drop_last_page=False,
     )
 
     orchestrator.run(config)
