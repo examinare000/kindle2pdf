@@ -555,3 +555,253 @@ class TestWindowsWindowControllerTurnPageClick:
             )
 
         assert calls == []
+
+
+class TestEnsureWindowForegroundOrchestration:
+    """Tests for _ensure_window_foreground pure orchestration function.
+
+    The function coordinates the attach/detach logic for breaking Windows 11's
+    foreground-lock restriction on SetForegroundWindow. Tests verify:
+    - The finally-block guarantee: detach always happens if attach succeeded.
+    - Thread ID comparison: attach is skipped if fg thread == current thread.
+    - Graceful handling of missing foreground window.
+    """
+
+    def test_skips_attach_when_same_thread(self):
+        """If foreground thread == current thread, no attach/detach needed."""
+        from kindle2pdf.window_controller_win import _ensure_window_foreground
+
+        calls = []
+
+        def _restore(hwnd):
+            calls.append(("restore", hwnd))
+
+        def _get_fg():
+            calls.append(("get_fg",))
+            return 111
+
+        def _get_fg_tid(hwnd):
+            calls.append(("get_fg_tid", hwnd))
+            return 42
+
+        def _get_our_tid():
+            calls.append(("get_our_tid",))
+            return 42
+
+        def _attach(our_tid, fg_tid, flag):
+            calls.append(("attach", our_tid, fg_tid, flag))
+            return True
+
+        def _bring_to_top(hwnd):
+            calls.append(("bring_to_top", hwnd))
+
+        def _set_fg(hwnd):
+            calls.append(("set_fg", hwnd))
+
+        _ensure_window_foreground(
+            222,
+            restore_if_iconic=_restore,
+            get_foreground_window=_get_fg,
+            get_foreground_thread_id=_get_fg_tid,
+            get_current_thread_id=_get_our_tid,
+            attach_thread_input=_attach,
+            bring_window_to_top=_bring_to_top,
+            set_foreground_window=_set_fg,
+        )
+
+        # No attach/detach should occur
+        assert ("attach", 42, 42, True) not in calls
+        assert ("attach", 42, 42, False) not in calls
+        # But bring_to_top and set_fg should
+        assert ("bring_to_top", 222) in calls
+        assert ("set_fg", 222) in calls
+
+    def test_attaches_and_detaches_when_different_thread(self):
+        """If foreground thread != current thread, attach then detach."""
+        from kindle2pdf.window_controller_win import _ensure_window_foreground
+
+        calls = []
+
+        def _restore(hwnd):
+            calls.append(("restore", hwnd))
+
+        def _get_fg():
+            calls.append(("get_fg",))
+            return 111
+
+        def _get_fg_tid(hwnd):
+            calls.append(("get_fg_tid", hwnd))
+            return 100
+
+        def _get_our_tid():
+            calls.append(("get_our_tid",))
+            return 200
+
+        def _attach(our_tid, fg_tid, flag):
+            calls.append(("attach", our_tid, fg_tid, flag))
+            return True
+
+        def _bring_to_top(hwnd):
+            calls.append(("bring_to_top", hwnd))
+
+        def _set_fg(hwnd):
+            calls.append(("set_fg", hwnd))
+
+        _ensure_window_foreground(
+            222,
+            restore_if_iconic=_restore,
+            get_foreground_window=_get_fg,
+            get_foreground_thread_id=_get_fg_tid,
+            get_current_thread_id=_get_our_tid,
+            attach_thread_input=_attach,
+            bring_window_to_top=_bring_to_top,
+            set_foreground_window=_set_fg,
+        )
+
+        # Attach should be called with our_tid=200, fg_tid=100, flag=True
+        assert ("attach", 200, 100, True) in calls
+        # Detach should be called after set_fg
+        assert ("attach", 200, 100, False) in calls
+
+    def test_detach_happens_after_set_foreground_window(self):
+        """Detach (flag=False) must come after set_foreground_window."""
+        from kindle2pdf.window_controller_win import _ensure_window_foreground
+
+        call_order = []
+
+        def _restore(hwnd):
+            pass
+
+        def _get_fg():
+            return 111
+
+        def _get_fg_tid(hwnd):
+            return 100
+
+        def _get_our_tid():
+            return 200
+
+        def _attach(our_tid, fg_tid, flag):
+            call_order.append(("attach", flag))
+            return True
+
+        def _bring_to_top(hwnd):
+            call_order.append(("bring_to_top",))
+
+        def _set_fg(hwnd):
+            call_order.append(("set_fg",))
+
+        _ensure_window_foreground(
+            222,
+            restore_if_iconic=_restore,
+            get_foreground_window=_get_fg,
+            get_foreground_thread_id=_get_fg_tid,
+            get_current_thread_id=_get_our_tid,
+            attach_thread_input=_attach,
+            bring_window_to_top=_bring_to_top,
+            set_foreground_window=_set_fg,
+        )
+
+        # Order should be: attach(True), bring_to_top, set_fg, attach(False)
+        assert call_order == [
+            ("attach", True),
+            ("bring_to_top",),
+            ("set_fg",),
+            ("attach", False),
+        ]
+
+    def test_detach_happens_even_if_set_foreground_window_raises(self):
+        """Detach must happen in finally, even if set_foreground_window raises."""
+        from kindle2pdf.window_controller_win import _ensure_window_foreground
+
+        calls = []
+
+        def _restore(hwnd):
+            pass
+
+        def _get_fg():
+            return 111
+
+        def _get_fg_tid(hwnd):
+            return 100
+
+        def _get_our_tid():
+            return 200
+
+        def _attach(our_tid, fg_tid, flag):
+            calls.append(("attach", flag))
+            return True
+
+        def _bring_to_top(hwnd):
+            calls.append(("bring_to_top",))
+
+        def _set_fg(hwnd):
+            calls.append(("set_fg",))
+            raise RuntimeError("SetForegroundWindow failed")
+
+        with pytest.raises(RuntimeError):
+            _ensure_window_foreground(
+                222,
+                restore_if_iconic=_restore,
+                get_foreground_window=_get_fg,
+                get_foreground_thread_id=_get_fg_tid,
+                get_current_thread_id=_get_our_tid,
+                attach_thread_input=_attach,
+                bring_window_to_top=_bring_to_top,
+                set_foreground_window=_set_fg,
+            )
+
+        # Detach (flag=False) must still have been called
+        assert ("attach", False) in calls
+
+    def test_no_foreground_window_skips_attach(self):
+        """If get_foreground_window returns None, set foreground and return."""
+        from kindle2pdf.window_controller_win import _ensure_window_foreground
+
+        calls = []
+
+        def _restore(hwnd):
+            calls.append(("restore", hwnd))
+
+        def _get_fg():
+            calls.append(("get_fg",))
+            return None
+
+        def _get_fg_tid(hwnd):
+            calls.append(("get_fg_tid", hwnd))
+            raise AssertionError("Should not be called")
+
+        def _get_our_tid():
+            calls.append(("get_our_tid",))
+            raise AssertionError("Should not be called")
+
+        def _attach(our_tid, fg_tid, flag):
+            calls.append(("attach", our_tid, fg_tid, flag))
+            raise AssertionError("Should not be called")
+
+        def _bring_to_top(hwnd):
+            calls.append(("bring_to_top", hwnd))
+            raise AssertionError("Should not be called")
+
+        def _set_fg(hwnd):
+            calls.append(("set_fg", hwnd))
+
+        _ensure_window_foreground(
+            222,
+            restore_if_iconic=_restore,
+            get_foreground_window=_get_fg,
+            get_foreground_thread_id=_get_fg_tid,
+            get_current_thread_id=_get_our_tid,
+            attach_thread_input=_attach,
+            bring_window_to_top=_bring_to_top,
+            set_foreground_window=_set_fg,
+        )
+
+        # Only restore and set_fg should be called
+        assert ("restore", 222) in calls
+        assert ("get_fg",) in calls
+        assert ("set_fg", 222) in calls
+        # No threading or bringing to top
+        assert not any(c[0] == "get_fg_tid" for c in calls)
+        assert not any(c[0] == "attach" for c in calls)
+        assert not any(c[0] == "bring_to_top" for c in calls)

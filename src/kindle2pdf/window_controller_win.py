@@ -69,10 +69,6 @@ _MAX_PATH = 260
 _DWMWA_EXTENDED_FRAME_BOUNDS = 9
 
 _SW_RESTORE = 9
-_VK_MENU = 0x12
-# Standard PC/AT "make" scan code for the (left) Alt key.
-_ALT_SCAN_CODE = 0x38
-
 _KEYEVENTF_EXTENDEDKEY = 0x0001
 _KEYEVENTF_KEYUP = 0x0002
 _KEYEVENTF_SCANCODE = 0x0008
@@ -82,6 +78,65 @@ _MOUSEEVENTF_LEFTUP = 0x0004
 
 _INPUT_MOUSE = 0
 _INPUT_KEYBOARD = 1
+
+
+def _ensure_window_foreground(
+    hwnd: int,
+    *,
+    restore_if_iconic: Callable[[int], None],
+    get_foreground_window: Callable[[], int | None],
+    get_foreground_thread_id: Callable[[int], int],
+    get_current_thread_id: Callable[[], int],
+    attach_thread_input: Callable[[int, int, bool], bool],
+    bring_window_to_top: Callable[[int], None],
+    set_foreground_window: Callable[[int], None],
+) -> None:
+    """Pure orchestration for breaking Windows 11's foreground-lock restriction.
+
+    Coordinates attaching/detaching from the foreground thread's input queue via
+    AttachThreadInput to allow SetForegroundWindow to take effect. The finally
+    block ensures detach is always called if attach succeeded, protecting against
+    exceptions raised by bring_to_top or set_foreground_window.
+
+    Windows 11 enforces a "foreground lock": SetForegroundWindow silently fails
+    unless the calling thread generated the most recent input event. On Windows 11,
+    the ALT-key-tap workaround (synthesizing a fake input event) no longer breaks
+    this lock against a fully separate foreground app. Instead, we temporarily
+    attach this thread's input queue to the foreground thread's queue via
+    AttachThreadInput; while attached, SetForegroundWindow is honored.
+
+    Verified working 3/3 against the Microsoft Store Kindle app 1.0.18632
+    (process still named Kindle.exe, a normal Win32 top-level window, not UWP).
+
+    Args:
+        hwnd: Target window handle to bring to foreground.
+        restore_if_iconic: Callable to restore window if minimized.
+        get_foreground_window: Callable returning current foreground hwnd or None.
+        get_foreground_thread_id: Callable(hwnd) -> thread_id of that window.
+        get_current_thread_id: Callable returning current thread ID.
+        attach_thread_input: Callable(our_tid, fg_tid, flag) -> bool. Attaches
+            (flag=True) or detaches (flag=False). Returns True if successful.
+        bring_window_to_top: Callable(hwnd) to call BringWindowToTop.
+        set_foreground_window: Callable(hwnd) to call SetForegroundWindow.
+    """
+    restore_if_iconic(hwnd)
+
+    fg_hwnd = get_foreground_window()
+    if fg_hwnd is None:
+        set_foreground_window(hwnd)
+        return
+
+    fg_tid = get_foreground_thread_id(fg_hwnd)
+    our_tid = get_current_thread_id()
+
+    # Only attach if threads are different and attach succeeds.
+    attached = (fg_tid != our_tid) and attach_thread_input(our_tid, fg_tid, True)
+    try:
+        bring_window_to_top(hwnd)
+        set_foreground_window(hwnd)
+    finally:
+        if attached:
+            attach_thread_input(our_tid, fg_tid, False)
 
 
 class _RECT(ctypes.Structure):
@@ -300,24 +355,65 @@ def is_window_valid(hwnd: int) -> bool:
 def bring_to_foreground(hwnd: int) -> None:
     """Restore (if minimized) and bring a window to the foreground.
 
-    Thin glue over `ShowWindow`/`SetForegroundWindow`, isolated so tests can
+    Thin glue over the AttachThreadInput-based orchestration for breaking
+    Windows 11's foreground-lock restriction, isolated so tests can
     monkeypatch it without touching the real Win32 API.
 
     Windows enforces a "foreground lock": SetForegroundWindow silently fails
-    (returns FALSE, no error raised) unless the calling process generated
-    the most recent input event. Synthesizing a harmless ALT key tap via
-    SendInput first satisfies that check -- the tap itself counts as "this
-    process generated input" -- letting the following SetForegroundWindow
-    call actually take effect instead of being silently ignored. This is a
-    well-known, widely-used workaround for the foreground-lock restriction.
+    (returns FALSE, no error raised) unless the calling thread has generated
+    the most recent input event. On Windows 11, synthesizing input events
+    (e.g., ALT key taps) no longer breaks this lock against a fully separate
+    foreground application. Instead, we temporarily attach this thread's
+    input queue to the foreground thread's queue via AttachThreadInput; while
+    attached, SetForegroundWindow is honored.
+
+    This technique was verified working 3/3 against the Microsoft Store Kindle
+    app version 1.0.18632 (process named Kindle.exe, a standard Win32 top-level
+    window, not a UWP/ApplicationFrameHost wrapper).
     """
     user32 = ctypes.windll.user32
-    hwnd_ptr = ctypes.c_void_p(hwnd)
-    if user32.IsIconic(hwnd_ptr):
-        user32.ShowWindow(hwnd_ptr, _SW_RESTORE)
+    kernel32 = ctypes.windll.kernel32
 
-    _tap_alt_key()
-    user32.SetForegroundWindow(hwnd_ptr)
+    def _restore_if_iconic(h: int) -> None:
+        if user32.IsIconic(ctypes.c_void_p(h)):
+            user32.ShowWindow(ctypes.c_void_p(h), _SW_RESTORE)
+
+    def _get_foreground_window() -> int | None:
+        user32.GetForegroundWindow.restype = ctypes.c_void_p
+        fg = user32.GetForegroundWindow()
+        return fg if fg else None
+
+    def _get_foreground_thread_id(h: int) -> int:
+        """Get the thread ID of a window via GetWindowThreadProcessId.
+
+        GetWindowThreadProcessId returns the thread ID; the process ID is
+        written to the optional out-parameter (which we pass as None).
+        """
+        return user32.GetWindowThreadProcessId(ctypes.c_void_p(h), None)
+
+    def _get_current_thread_id() -> int:
+        return kernel32.GetCurrentThreadId()
+
+    def _attach_thread_input(our_tid: int, fg_tid: int, attach: bool) -> bool:
+        result = user32.AttachThreadInput(our_tid, fg_tid, attach)
+        return bool(result)
+
+    def _bring_window_to_top(h: int) -> None:
+        user32.BringWindowToTop(ctypes.c_void_p(h))
+
+    def _set_foreground_window(h: int) -> None:
+        user32.SetForegroundWindow(ctypes.c_void_p(h))
+
+    _ensure_window_foreground(
+        hwnd,
+        restore_if_iconic=_restore_if_iconic,
+        get_foreground_window=_get_foreground_window,
+        get_foreground_thread_id=_get_foreground_thread_id,
+        get_current_thread_id=_get_current_thread_id,
+        attach_thread_input=_attach_thread_input,
+        bring_window_to_top=_bring_window_to_top,
+        set_foreground_window=_set_foreground_window,
+    )
 
 
 def send_key(vk: int, scan: int) -> None:
@@ -341,23 +437,9 @@ def send_key(vk: int, scan: int) -> None:
     _send_key_input(scan, flags_up)
 
 
-def _tap_alt_key() -> None:
-    """Synthesize a harmless ALT key down+up; see bring_to_foreground()."""
-    flags_down = _KEYEVENTF_EXTENDEDKEY
-    flags_up = flags_down | _KEYEVENTF_KEYUP
-    _send_key_input_vk(_VK_MENU, _ALT_SCAN_CODE, flags_down)
-    _send_key_input_vk(_VK_MENU, _ALT_SCAN_CODE, flags_up)
-
-
 def _send_key_input(scan: int, flags: int) -> None:
     """Build and dispatch a single scan-code-only KEYBDINPUT via SendInput."""
     _dispatch_keybd_input(wVk=0, wScan=scan, flags=flags)
-
-
-def _send_key_input_vk(vk: int, scan: int, flags: int) -> None:
-    """Build and dispatch a single KEYBDINPUT with an explicit VK (used only
-    for the internal ALT-tap workaround, which needs the actual VK_MENU)."""
-    _dispatch_keybd_input(wVk=vk, wScan=scan, flags=flags)
 
 
 def _dispatch_keybd_input(*, wVk: int, wScan: int, flags: int) -> None:
