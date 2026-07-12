@@ -18,7 +18,7 @@ import ctypes
 import importlib.util
 import sys
 
-from kindle2pdf.models import PageMode
+from kindle2pdf.models import PageMode, ScreenRegion
 from kindle2pdf.ocr.base import OcrEngine
 
 # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, as defined by winuser.h
@@ -140,6 +140,40 @@ def create_ocr_engine(name: str, mode: PageMode) -> OcrEngine:
         )
 
     raise ValueError(f"不明なOCRエンジンです: {name!r}（apple / windows のいずれかを指定してください）。")
+
+
+def auto_scan_region(window) -> ScreenRegion:
+    """Resolve the scan region to capture, without requiring a saved calibration.
+
+    Windows has no built-in way for a user to read off window pixel
+    coordinates, so `run` derives the region live from the Kindle window's
+    current frame/DPI there instead of hard-requiring `calibrate` first.
+    macOS has no equivalent frame source precise enough to safely automate
+    this exclusion (and already has an easy way to calibrate visually), so
+    calibrate stays mandatory there.
+
+    Args:
+        window: The window controller returned by create_window_controller().
+            Expected to expose get_scan_region() on win32 (duck-typed, like
+            every other collaborator this factory module hands to cli.py --
+            not type-checked here).
+
+    Returns:
+        The derived ScreenRegion on win32.
+
+    Raises:
+        RuntimeError: On win32, if no Kindle window could be resolved (distinct
+            from "no calibration saved" -- the window itself is missing). On
+            any other platform, unconditionally (calibrate is required there).
+    """
+    if sys.platform == "win32":
+        region = window.get_scan_region()
+        if region is None:
+            raise RuntimeError(
+                "Kindleウィンドウが見つかりません。Kindleを起動し書籍を開いてから実行してください。"
+            )
+        return region
+    raise RuntimeError("キャリブレーション未設定です。先に calibrate を実行してください。")
 
 
 def bootstrap_platform() -> None:

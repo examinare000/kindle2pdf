@@ -17,6 +17,7 @@ import pytest
 from kindle2pdf.models import PageMode, ScreenRegion, TurnDirection, TurnMethod
 from kindle2pdf.window_controller_win import (
     WindowsWindowController,
+    derive_scan_region,
     key_codes_for,
     matches_kindle_process,
 )
@@ -109,6 +110,44 @@ class TestMatchesKindleProcess:
 
     def test_matches_any_of_multiple_exe_names(self):
         assert matches_kindle_process(r"C:\Apps\OtherKindle.exe", ("kindle.exe", "otherkindle.exe"))
+
+
+class TestDeriveScanRegion:
+    """Tests for derive_scan_region pure function: excludes the title-bar and
+    footer bands (DIP, scaled by DPI) from a window's visible frame.
+
+    Values mirror the real-hardware measurement (Microsoft Store "Amazon
+    Kindle: Reading App" v1.0.18632, 2026-07-12, see module docstring/
+    _TITLE_BAR_DIP/_FOOTER_DIP): 48 DIP top + 48 DIP bottom at 96 DPI.
+    """
+
+    def test_dpi_96_excludes_48px_top_and_bottom(self):
+        region = derive_scan_region((100, 200, 800, 1000), dpi=96)
+
+        assert region == ScreenRegion(x=100, y=248, width=800, height=904)
+
+    def test_dpi_96_width_is_unchanged(self):
+        region = derive_scan_region((10, 20, 500, 700), dpi=96)
+
+        assert region.width == 500
+
+    def test_dpi_144_scales_offsets_to_72px(self):
+        """144 DPI (150% scaling) scales both bands proportionally: 48 * 144/96 = 72."""
+        region = derive_scan_region((0, 0, 800, 1000), dpi=144)
+
+        assert region == ScreenRegion(x=0, y=72, width=800, height=856)
+
+    def test_height_at_or_below_excluded_bands_raises_value_error(self):
+        """A frame no taller than the combined top+bottom exclusion (e.g. the
+        window is too small, or the reader view is not yet shown) cannot
+        yield a positive-height region."""
+        with pytest.raises(ValueError):
+            derive_scan_region((0, 0, 800, 96), dpi=96)
+
+    def test_custom_top_bottom_dip_overrides_defaults(self):
+        region = derive_scan_region((0, 0, 800, 1000), dpi=96, top_dip=10, bottom_dip=20)
+
+        assert region == ScreenRegion(x=0, y=10, width=800, height=970)
 
 
 def _make_controller(monkeypatch, *, windows, image_paths=None, is_valid=True):
@@ -431,6 +470,41 @@ class TestWindowsWindowControllerGetWindowFrame:
         monkeypatch.setattr(wcw, "get_extended_frame", lambda hwnd: None)
 
         assert controller.get_window_frame() is None
+
+
+class TestWindowsWindowControllerGetScanRegion:
+    """Tests for WindowsWindowController.get_scan_region: composes
+    get_extended_frame + get_window_dpi via derive_scan_region."""
+
+    def test_returns_region_derived_from_frame_and_dpi(self, monkeypatch):
+        import kindle2pdf.window_controller_win as wcw
+
+        controller = _make_controller(
+            monkeypatch,
+            windows=[(111, 100)],
+            image_paths={100: r"C:\Amazon\Kindle\kindle.exe"},
+        )
+        monkeypatch.setattr(wcw, "get_extended_frame", lambda hwnd: (10, 20, 800, 600))
+        monkeypatch.setattr(wcw, "get_window_dpi", lambda hwnd: 96)
+
+        assert controller.get_scan_region() == ScreenRegion(x=10, y=68, width=800, height=504)
+
+    def test_returns_none_when_window_unresolvable(self, monkeypatch):
+        controller = _make_controller(monkeypatch, windows=[], image_paths={})
+
+        assert controller.get_scan_region() is None
+
+    def test_returns_none_when_get_extended_frame_fails(self, monkeypatch):
+        import kindle2pdf.window_controller_win as wcw
+
+        controller = _make_controller(
+            monkeypatch,
+            windows=[(111, 100)],
+            image_paths={100: r"C:\Amazon\Kindle\kindle.exe"},
+        )
+        monkeypatch.setattr(wcw, "get_extended_frame", lambda hwnd: None)
+
+        assert controller.get_scan_region() is None
 
 
 class TestWindowsWindowControllerGetWindowTitle:

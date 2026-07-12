@@ -17,7 +17,7 @@ import types
 import pytest
 
 from kindle2pdf import platform_factory
-from kindle2pdf.models import PageMode
+from kindle2pdf.models import PageMode, ScreenRegion
 
 
 class TestDefaultOcrEngineName:
@@ -188,6 +188,28 @@ class TestCreateOcrEngine:
 
         with pytest.raises(ValueError):
             platform_factory.create_ocr_engine("bogus", PageMode.HORIZONTAL)
+
+
+class TestAutoScanRegion:
+    """auto_scan_region(window) dispatches by sys.platform: win32 derives
+    the region live from the window (calibrate optional there); any other
+    platform still requires a saved calibration (calibrate mandatory)."""
+
+    def test_win32_none_scan_region_raises_runtime_error_naming_kindle(self, monkeypatch):
+        """window.get_scan_region() returning None means the Kindle window
+        itself could not be resolved (not merely "no calibration saved")."""
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+        fake_window = type("FakeWindow", (), {"get_scan_region": lambda self: None})()
+
+        with pytest.raises(RuntimeError, match="見つかりません"):
+            platform_factory.auto_scan_region(fake_window)
+
+    def test_darwin_raises_runtime_error_requiring_calibrate(self, monkeypatch):
+        monkeypatch.setattr(platform_factory.sys, "platform", "darwin")
+        fake_window = type("FakeWindow", (), {})()
+
+        with pytest.raises(RuntimeError, match="calibrate"):
+            platform_factory.auto_scan_region(fake_window)
 
 
 class TestBootstrapPlatform:

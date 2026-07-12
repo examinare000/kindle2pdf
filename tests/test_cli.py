@@ -189,9 +189,32 @@ class TestCalibrateCommand:
 
 
 class TestRunCommandCalibrationGate:
-    def test_run_without_calibration_fails(self, tmp_path):
+    """No saved calibration is only ever tolerated on win32 (auto scan-region
+    derivation); every other platform must still hard-require `calibrate`,
+    exactly as before this feature existed anywhere.
+
+    sys.platform is monkeypatched (via platform_factory.sys, matching every
+    other platform-dispatch test in this suite) rather than relying on
+    whatever OS actually runs the test, so this assertion holds
+    deterministically regardless of the host running the suite.
+    """
+
+    def test_run_without_calibration_on_non_windows_requires_calibrate(
+        self, tmp_path, monkeypatch
+    ):
+        from kindle2pdf import platform_factory
+
         config_path = tmp_path / "calibration.json"
         runner = CliRunner()
+
+        monkeypatch.setattr(platform_factory.sys, "platform", "darwin")
+        fake_window = type(
+            "FakeWindow",
+            (),
+            {"get_window_title": lambda self: "本", "activate": lambda self: None},
+        )()
+        monkeypatch.setattr("kindle2pdf.cli.create_window_controller", lambda: fake_window)
+        monkeypatch.setattr("kindle2pdf.cli.create_ocr_engine", lambda name, mode: object())
 
         result = runner.invoke(
             cli, ["run", "--mode", "vertical", "--config", str(config_path)]
@@ -199,6 +222,88 @@ class TestRunCommandCalibrationGate:
 
         assert result.exit_code != 0
         assert "キャリブレーション" in result.output
+
+
+class TestRunCommandAutoScanRegion:
+    """Windows では calibrate が無くても `platform_factory.auto_scan_region`
+    経由でウィンドウから自動導出した領域が使われる。"""
+
+    def test_no_calibration_uses_auto_scan_region_result(self, tmp_path, monkeypatch):
+        config_path = tmp_path / "calibration.json"
+        output_dir = tmp_path / "output"
+        derived_region = ScreenRegion(x=1, y=2, width=300, height=400)
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        mocks["window"].return_value.get_window_title.return_value = "本"
+        try:
+            monkeypatch.setattr(
+                "kindle2pdf.cli.auto_scan_region", lambda window: derived_region
+            )
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code == 0, result.output
+        orchestrator_kwargs = mocks["orchestrator"].call_args.kwargs
+        assert orchestrator_kwargs["region"] == derived_region
+
+    def test_no_calibration_and_auto_scan_region_failure_becomes_clean_error(
+        self, tmp_path, monkeypatch
+    ):
+        """On a platform without auto-derivation (e.g. darwin), or a win32
+        host that cannot find the Kindle window, auto_scan_region raises
+        RuntimeError -- this must surface as a clean click.ClickException,
+        not a raw traceback, matching every other RuntimeError-to-
+        ClickException conversion in this command."""
+        config_path = tmp_path / "calibration.json"
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        try:
+
+            def _raise_calibrate_required(window):
+                raise RuntimeError(
+                    "キャリブレーション未設定です。先に calibrate を実行してください。"
+                )
+
+            monkeypatch.setattr(
+                "kindle2pdf.cli.auto_scan_region", _raise_calibrate_required
+            )
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code != 0
+        assert "Traceback" not in result.output
+        assert "RuntimeError" not in result.output
+        assert "キャリブレーション" in result.output
+        mocks["orchestrator"].assert_not_called()
 
 
 class TestRunCommandValidation:

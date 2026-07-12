@@ -69,6 +69,25 @@ _MAX_PATH = 260
 # 10/11), matching what a user actually sees as the window's edge.
 _DWMWA_EXTENDED_FRAME_BOUNDS = 9
 
+# Windows has no built-in tool for reading off a window's pixel coordinates,
+# which made calibrate's manual "x,y,width,height" entry a real usability
+# barrier. These two bands let auto scan-region derivation exclude the
+# title bar and page-number footer from the DWM extended frame without a
+# saved calibration. Measured on the Microsoft Store "Amazon Kindle: Reading
+# App" v1.0.18632 at 96 DPI (100% scaling), 2026-07-12 real-hardware
+# verification: the app draws a WinUI custom title bar *inside* its client
+# area (unlike a classic Win32 caption bar), so GetClientRect's top edge
+# coincides with the DWM extended frame's top edge and cannot be used to
+# exclude it -- only a measured offset can. The background band behind the
+# title bar/menu (RGB 247,249,250) fills y=0..47 and switches to white (page
+# content) exactly at y=48, giving a 48 DIP title-bar height. Likewise the
+# "ページ N/M P%" footer text floats roughly 28-40px above the frame's
+# bottom edge (drawn over white background, not a filled band); the body
+# copy ends well above that with margin to spare, so excluding 48 DIP from
+# the bottom removes the footer without ever clipping body text.
+_TITLE_BAR_DIP = 48
+_FOOTER_DIP = 48
+
 _SW_RESTORE = 9
 _KEYEVENTF_EXTENDEDKEY = 0x0001
 _KEYEVENTF_KEYUP = 0x0002
@@ -341,6 +360,65 @@ def get_extended_frame(hwnd: int) -> tuple[int, int, int, int] | None:
         fallback_rect.right - fallback_rect.left,
         fallback_rect.bottom - fallback_rect.top,
     )
+
+
+def derive_scan_region(
+    frame: tuple[int, int, int, int],
+    dpi: int,
+    top_dip: int = _TITLE_BAR_DIP,
+    bottom_dip: int = _FOOTER_DIP,
+) -> ScreenRegion:
+    """Derive a scan region from a window's frame by excluding the top and
+    bottom bands (title bar and page-number footer), scaled from DIP to the
+    window's actual DPI.
+
+    Args:
+        frame: Window's visible frame (x, y, w, h) in physical px, as
+            returned by get_extended_frame.
+        dpi: Window's DPI, as returned by get_window_dpi. 96 is the DIP
+            baseline (100% scaling); higher values scale both bands up.
+        top_dip: Height of the top band to exclude, in DIP. Defaults to
+            _TITLE_BAR_DIP.
+        bottom_dip: Height of the bottom band to exclude, in DIP. Defaults
+            to _FOOTER_DIP.
+
+    Returns:
+        A ScreenRegion covering the frame with the scaled top/bottom bands
+        removed; x and width are left unchanged (only the top/bottom bars
+        are excluded, per this feature's scope).
+
+    Raises:
+        ValueError: If the resulting height is not positive -- the frame is
+            too small for the excluded bands to fit (e.g. the window is
+            still minimized/tiny, or the reader view is not yet shown).
+    """
+    x, y, w, h = frame
+    top = round(top_dip * dpi / 96)
+    bottom = round(bottom_dip * dpi / 96)
+    new_height = h - top - bottom
+    if new_height <= 0:
+        raise ValueError(
+            "ウィンドウが小さすぎるか、リーダー表示になっていません"
+            f"（フレーム高さ={h}px、上下除外分={top + bottom}px）。"
+            "Kindleで書籍を開いた状態でウィンドウを最大化してから実行してください。"
+        )
+    return ScreenRegion(x=x, y=y + top, width=w, height=new_height)
+
+
+def get_window_dpi(hwnd: int) -> int:
+    """Get a window's DPI via GetDpiForWindow, or 96 (the DIP baseline) on failure.
+
+    Thin glue over `user32!GetDpiForWindow` (Windows 10 1607+), isolated so
+    tests can monkeypatch it without touching the real Win32 API. Falls back
+    to 96 -- meaning "no scaling" to derive_scan_region's DIP-to-px math --
+    if the API is unavailable (AttributeError, e.g. an older Windows without
+    this export) or reports a falsy value (0).
+    """
+    try:
+        dpi = ctypes.windll.user32.GetDpiForWindow(ctypes.c_void_p(hwnd))
+    except AttributeError:
+        return 96
+    return dpi if dpi else 96
 
 
 def is_window_valid(hwnd: int) -> bool:
@@ -623,6 +701,27 @@ class WindowsWindowController:
         if hwnd is None:
             return None
         return get_extended_frame(hwnd)
+
+    def get_scan_region(self) -> ScreenRegion | None:
+        """Derive the scan region to capture, without a saved calibration.
+
+        Excludes the title bar and page-number footer (see _TITLE_BAR_DIP/
+        _FOOTER_DIP) from the window's current DWM frame, scaled to its
+        current DPI -- the calibrate-free path `platform_factory.
+        auto_scan_region` uses on Windows.
+
+        Returns:
+            The derived ScreenRegion, or None if the Kindle window cannot be
+            resolved or its frame cannot be determined.
+        """
+        hwnd = self._resolve_hwnd()
+        if hwnd is None:
+            return None
+        frame = get_extended_frame(hwnd)
+        if frame is None:
+            return None
+        dpi = get_window_dpi(hwnd)
+        return derive_scan_region(frame, dpi)
 
     def get_window_title(self) -> str | None:
         """Get the Kindle window's title, cleaned of the app-name suffix, or None on failure."""

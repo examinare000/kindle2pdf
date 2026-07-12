@@ -34,6 +34,7 @@ from kindle2pdf.pdf_writer import PdfWriter, compact_pdf
 # dispatches to the concrete darwin/win32 implementation at call time, so
 # this module itself stays importable (and testable) on any OS.
 from kindle2pdf.platform_factory import (
+    auto_scan_region,
     bootstrap_platform,
     create_capturer,
     create_ocr_engine,
@@ -172,7 +173,11 @@ def cli() -> None:
     help="キャリブレーション設定ファイルの保存先。",
 )
 def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
-    """Kindleウィンドウのキャプチャ領域をキャリブレーションする。"""
+    """Kindleウィンドウのキャプチャ領域をキャリブレーションする。
+
+    Windowsでは run 実行時にウィンドウから領域を自動導出するため省略可能。
+    calibrate は自動導出結果を上書きしたい場合（カスタム領域指定など）に使う。
+    """
     store = ConfigStore(config)
     calibrator = Calibrator(store)
     try:
@@ -292,7 +297,10 @@ def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
     type=click.Path(dir_okay=False, path_type=Path),
     default=str(_DEFAULT_CONFIG_PATH),
     show_default=True,
-    help="キャリブレーション設定ファイルの読み込み元。",
+    help=(
+        "キャリブレーション設定ファイルの読み込み元。"
+        "Windowsでは未設定でもウィンドウから領域を自動導出するため省略可能。"
+    ),
 )
 def run(
     mode: str,
@@ -316,12 +324,11 @@ def run(
 ) -> None:
     """キャリブレーション済みのKindleウィンドウをキャプチャしてPDFを生成する。"""
     store = ConfigStore(config)
+    # Not raised on immediately: a missing calibration is only fatal on
+    # platforms without auto scan-region derivation (see auto_scan_region
+    # below), so the raise/fallback decision waits until after the window is
+    # created and activated.
     calibration = store.load_calibration()
-    if calibration is None:
-        raise click.ClickException(
-            "キャリブレーション未設定です。先に calibrate を実行してください。"
-        )
-    region, _display = calibration
 
     turn_method_enum = TurnMethod(turn_method)
     turn_direction_enum = TurnDirection(turn_direction)
@@ -335,6 +342,32 @@ def run(
         window = create_window_controller()
     except RuntimeError as e:
         raise click.ClickException(str(e)) from e
+
+    # Build the OCR engine before touching the window (activate()), so an
+    # unsupported --ocr/platform combination (e.g. --ocr apple on Windows)
+    # fails fast with a clean error instead of after already stealing focus.
+    try:
+        ocr_engine = create_ocr_engine(ocr, PageMode(mode))
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
+
+    try:
+        window.activate()
+    except (RuntimeError, subprocess.CalledProcessError) as e:
+        raise click.ClickException(
+            f"Kindleウィンドウのアクティブ化に失敗しました: {e}"
+        ) from e
+
+    # Region resolution comes after activate(): auto_scan_region reads the
+    # window's *current* frame/DPI, so the window must already be restored/
+    # visible (not minimized) for the derived geometry to be meaningful.
+    if calibration is not None:
+        region, _display = calibration
+    else:
+        try:
+            region = auto_scan_region(window)
+        except RuntimeError as e:
+            raise click.ClickException(str(e)) from e
 
     resolved_title = title
     if resolved_title is None:
@@ -370,21 +403,6 @@ def run(
 
     output_dir_path = Path(output_dir)
     output_pdf = output_dir_path / f"{sanitized_title}.pdf"
-
-    # Build the OCR engine before touching the window (activate()), so an
-    # unsupported --ocr/platform combination (e.g. --ocr apple on Windows)
-    # fails fast with a clean error instead of after already stealing focus.
-    try:
-        ocr_engine = create_ocr_engine(ocr, PageMode(mode))
-    except ValueError as e:
-        raise click.ClickException(str(e)) from e
-
-    try:
-        window.activate()
-    except (RuntimeError, subprocess.CalledProcessError) as e:
-        raise click.ClickException(
-            f"Kindleウィンドウのアクティブ化に失敗しました: {e}"
-        ) from e
 
     pdf_writer = PdfWriter(output_pdf, resume=output_pdf.exists())
     # Checkpoint is scoped by title (like the output PDF) so that processing a
