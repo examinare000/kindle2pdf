@@ -150,10 +150,12 @@ class TestDeriveScanRegion:
         assert region == ScreenRegion(x=0, y=10, width=800, height=970)
 
 
-def _make_controller(monkeypatch, *, windows, image_paths=None, is_valid=True):
+def _make_controller(
+    monkeypatch, *, windows, image_paths=None, is_valid=True, frames=None
+):
     """Build a WindowsWindowController with enumerate_top_level_windows,
-    get_process_image_path, and is_window_valid monkeypatched to scripted
-    values.
+    get_process_image_path, is_window_valid, and get_extended_frame
+    monkeypatched to scripted values.
 
     Args:
         windows: list of (hwnd, pid) tuples returned by
@@ -169,16 +171,34 @@ def _make_controller(monkeypatch, *, windows, image_paths=None, is_valid=True):
             through to the real, unmocked is_window_valid on the second
             call, and `ctypes.windll` does not exist on non-Windows
             platforms.
+        frames: dict of {hwnd: frame} or a (hwnd -> frame) callable, used by
+            get_extended_frame -- consulted by _resolve_hwnd() itself now
+            (largest-area selection among Kindle-owned matches), not just by
+            get_window_frame()/get_scan_region(). Defaults to a fixed
+            non-zero frame for every hwnd: callers with a single matching
+            Kindle window (the overwhelming majority of these tests) don't
+            need to care about frame size, since with only one candidate its
+            area never affects the max()-selection outcome. Without this
+            default, _resolve_hwnd would fall through to the real, unmocked
+            get_extended_frame -- same hazard as is_valid's default above,
+            just for a different glue function.
     """
     import kindle2pdf.window_controller_win as wcw
 
     image_paths = image_paths or {}
     is_valid_fn = is_valid if callable(is_valid) else (lambda hwnd: is_valid)
+    if frames is None:
+        frames_fn = lambda hwnd: (0, 0, 800, 600)
+    elif callable(frames):
+        frames_fn = frames
+    else:
+        frames_fn = lambda hwnd: frames.get(hwnd)
     monkeypatch.setattr(wcw, "enumerate_top_level_windows", lambda: windows)
     monkeypatch.setattr(
         wcw, "get_process_image_path", lambda pid: image_paths.get(pid)
     )
     monkeypatch.setattr(wcw, "is_window_valid", is_valid_fn)
+    monkeypatch.setattr(wcw, "get_extended_frame", frames_fn)
     return WindowsWindowController()
 
 
@@ -239,6 +259,73 @@ class TestResolveHwndCaching:
         controller.get_window_frame()
 
         assert len(enumerate_calls) == 2
+
+
+class TestResolveHwndLargestArea:
+    """Tests for _resolve_hwnd()'s largest-area selection among multiple
+    Kindle-owned top-level windows.
+
+    Real-hardware finding (2026-07-12): the Microsoft Store "Amazon Kindle:
+    Reading App" process owns several top-level windows simultaneously -- the
+    real reader window, a phantom with no title and a 0x0 frame, and
+    transient "Tooltip" popups that appear on cursor hover. Live enumeration
+    returned [(tooltip_hwnd, "Tooltip", 40x27), (main_hwnd, "Kindle",
+    1441x1080), (phantom_hwnd, None, 0x0)] in that order, so first-match
+    selection could return the tiny Tooltip window instead of the reader,
+    which then makes derive_scan_region raise ValueError.
+    """
+
+    def test_picks_largest_frame_over_first_enumerated_match(self, monkeypatch):
+        """Reproduces the live finding: enumeration order puts the Tooltip
+        popup (40x27) before the actual reader window (1441x1080) and a 0x0
+        phantom. Largest-area selection must return the reader hwnd, not
+        whichever Kindle-owned window happened to enumerate first."""
+        import kindle2pdf.window_controller_win as wcw
+
+        windows = [(2035188, 100), (134036, 100), (199560, 100)]
+        frames = {
+            2035188: (10, 30, 40, 27),  # Tooltip popup
+            134036: (-1, 13, 1441, 1080),  # real reader window
+            199560: (0, 0, 0, 0),  # phantom
+        }
+        monkeypatch.setattr(wcw, "enumerate_top_level_windows", lambda: windows)
+        monkeypatch.setattr(
+            wcw, "get_process_image_path", lambda pid: r"C:\Amazon\Kindle\kindle.exe"
+        )
+        monkeypatch.setattr(wcw, "get_extended_frame", lambda hwnd: frames[hwnd])
+        controller = WindowsWindowController()
+
+        assert controller._resolve_hwnd() == 134036
+
+    def test_falls_back_to_first_match_when_all_frames_are_zero_or_none(self, monkeypatch):
+        """If get_extended_frame can't determine any matching window's frame
+        (e.g. momentarily unavailable), selection must not regress to None --
+        it must fall back to the first enumerated Kindle-owned match."""
+        import kindle2pdf.window_controller_win as wcw
+
+        windows = [(111, 100), (222, 100)]
+        monkeypatch.setattr(wcw, "enumerate_top_level_windows", lambda: windows)
+        monkeypatch.setattr(
+            wcw, "get_process_image_path", lambda pid: r"C:\Amazon\Kindle\kindle.exe"
+        )
+        monkeypatch.setattr(wcw, "get_extended_frame", lambda hwnd: None)
+        controller = WindowsWindowController()
+
+        assert controller._resolve_hwnd() == 111
+
+    def test_returns_none_when_no_kindle_owned_window_matches(self, monkeypatch):
+        """Unchanged behavior: no Kindle-owned window among the enumerated
+        windows still resolves to None."""
+        import kindle2pdf.window_controller_win as wcw
+
+        monkeypatch.setattr(wcw, "enumerate_top_level_windows", lambda: [(111, 100)])
+        monkeypatch.setattr(
+            wcw, "get_process_image_path", lambda pid: r"C:\Windows\explorer.exe"
+        )
+        monkeypatch.setattr(wcw, "get_extended_frame", lambda hwnd: (0, 0, 800, 600))
+        controller = WindowsWindowController()
+
+        assert controller._resolve_hwnd() is None
 
 
 class TestWindowsWindowControllerActivate:

@@ -623,20 +623,52 @@ class WindowsWindowController:
         (recycling the handle value, or leaving it dangling), so a cache hit
         must not be trusted blindly. On a cache miss, re-resolves via a
         fresh window enumeration + exe-name match.
+
+        Among the Kindle-owned matches, the one with the largest frame area
+        (width*height) is selected, not simply the first one enumerated.
+        Real-hardware live verification (2026-07-12) found that the
+        Microsoft Store "Amazon Kindle: Reading App" process owns several
+        top-level windows at once: the actual reader window, a phantom
+        window (no title, 0x0 frame), and transient "Tooltip" popups that
+        appear on cursor hover (as small as 40x27). Enumeration order is not
+        guaranteed to put the reader window first -- a live capture returned
+        the Tooltip window before the reader -- so first-match selection
+        could resolve to a tiny popup instead of the reader, and
+        get_scan_region()/derive_scan_region would then raise ValueError on
+        the undersized frame. The reader window is reliably the largest of
+        the process's top-level windows, so largest-area selection is robust
+        regardless of how many transient/phantom windows happen to exist at
+        enumeration time.
         """
         if self._hwnd is not None and is_window_valid(self._hwnd):
             return self._hwnd
 
-        for hwnd, pid in enumerate_top_level_windows():
-            image_path = get_process_image_path(pid)
-            if matches_kindle_process(image_path, self.exe_names):
-                self._hwnd = hwnd
-                self._pid = pid
-                return hwnd
+        matches = [
+            (hwnd, pid)
+            for hwnd, pid in enumerate_top_level_windows()
+            if matches_kindle_process(get_process_image_path(pid), self.exe_names)
+        ]
+        if not matches:
+            self._hwnd = None
+            self._pid = None
+            return None
 
-        self._hwnd = None
-        self._pid = None
-        return None
+        def _frame_area(hwnd_pid: tuple[int, int]) -> int:
+            hwnd, _pid = hwnd_pid
+            frame = get_extended_frame(hwnd)
+            if frame is None:
+                return 0
+            _x, _y, w, h = frame
+            return w * h
+
+        # max() keeps the first element on ties, so if every candidate's
+        # frame is None/zero-area (frame momentarily undeterminable), this
+        # still falls back to the first enumerated match rather than
+        # silently discarding all candidates.
+        best_hwnd, best_pid = max(matches, key=_frame_area)
+        self._hwnd = best_hwnd
+        self._pid = best_pid
+        return best_hwnd
 
     def activate(self) -> None:
         """Bring the Kindle application window to the foreground.
