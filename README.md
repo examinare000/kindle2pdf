@@ -39,6 +39,7 @@ PDF は全文検索・引用・AI サービス（NotebookLM 等）への読み�
 | 外部ツール | `cliclick`（クリック送り `--turn click` を使う場合のみ。`brew install cliclick`） | 不要 |
 | 権限 | 実行元ターミナルに **画面収録**（Quartz ネイティブキャプチャ用）と **アクセシビリティ**（キー送出/クリック）を許可（TCC） | 不要（Windows には TCC 相当のプリフライト確認機構がない） |
 | 追加要件 | — | 日本語 OCR 言語パック（`Add-WindowsCapability`。詳細は運用文書）。縦書きは `--extra vertical-win`（torch 込みで数 GB）。`--title` の明示指定を推奨（詳細は運用文書） |
+| calibrate | 必須（座標を手軽に計測する手段がある: `Cmd+Shift+4` ドラッグ表示） | **不要**（ウィンドウから自動導出、上部メニューバー＋下部ページ番号バーを除外、DPI追従）。カスタム領域で上書きしたい場合は従来どおり `calibrate` も利用可能 |
 
 ## 使い方
 
