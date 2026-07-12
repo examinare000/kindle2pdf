@@ -98,6 +98,56 @@ def validate_region_in_bounds(
     )
 
 
+def clamp_region_to_bounds(
+    region: ScreenRegion, bounds: tuple[int, int, int, int]
+) -> ScreenRegion:
+    """Clamp a region to the intersection with virtual-screen bounds.
+
+    The DWM extended frame can extend ~1px beyond the virtual screen (a
+    window positioned flush to a monitor's edge). When deriving the scan
+    region from the live Kindle window, we keep the on-screen portion
+    rather than failing the entire capture — mss can only capture pixels
+    that are visible, so clamping to the valid on-screen rectangle is the
+    only safe path.
+
+    This is used *only* on the auto-derive path (platform_factory.auto_scan_region
+    on win32); manual calibration still validates strictly via
+    validate_region_in_bounds, preserving stale-calibration detection.
+
+    Args:
+        region: Capture area in physical px, virtual-screen coordinates.
+        bounds: (x, y, width, height) of the virtual screen, as returned
+            by virtual_screen_bounds().
+
+    Returns:
+        A new ScreenRegion clamped to the intersection of `region` and `bounds`.
+
+    Raises:
+        ValueError: If `region` is entirely outside `bounds` (e.g. the
+            window is off-screen).
+    """
+    bx, by, bwidth, bheight = bounds
+    right = bx + bwidth
+    bottom = by + bheight
+
+    # Compute the intersection
+    left = max(region.x, bx)
+    top = max(region.y, by)
+    clamped_right = min(region.x + region.width, right)
+    clamped_bottom = min(region.y + region.height, bottom)
+
+    # Check if there is any intersection
+    if clamped_right <= left or clamped_bottom <= top:
+        raise ValueError(
+            f"Region {region} is entirely outside the virtual screen bounds {bounds}. "
+            "Kindleウィンドウが画面外にあります。"
+        )
+
+    return ScreenRegion(
+        x=left, y=top, width=clamped_right - left, height=clamped_bottom - top
+    )
+
+
 def virtual_screen_bounds() -> tuple[int, int, int, int]:
     """Get the virtual screen's bounding box (x, y, width, height), in physical px.
 

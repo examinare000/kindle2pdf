@@ -22,6 +22,7 @@ from kindle2pdf.models import ScreenRegion
 from kindle2pdf.screen_capturer_win import (
     WindowsScreenCapturer,
     bgra_bytes_to_rgb_image,
+    clamp_region_to_bounds,
     validate_region_in_bounds,
 )
 
@@ -104,6 +105,75 @@ class TestValidateRegionInBounds:
 
         with pytest.raises(ValueError, match="calibrate"):
             validate_region_in_bounds(region, virtual_bounds)
+
+
+class TestClampRegionToBounds:
+    """Tests for clamp_region_to_bounds: intersect region with virtual-screen bounds.
+
+    The DWM extended frame can extend ~1px beyond the virtual screen (window
+    flush to a monitor edge). This function clamps the region to the on-screen
+    portion rather than failing the whole capture, while still raising if the
+    window is entirely outside the virtual screen.
+    """
+
+    def test_region_fully_inside_bounds_unchanged(self):
+        """A region fully inside bounds is returned unchanged."""
+        bounds = (0, 0, 1920, 1080)
+        region = ScreenRegion(x=100, y=50, width=800, height=600)
+
+        result = clamp_region_to_bounds(region, bounds)
+
+        assert result == region
+
+    def test_region_with_left_overhang_clamped_to_bounds(self):
+        """A region with x=-1 (1px left overhang) is clamped to x=0, width reduced by 1.
+
+        This mirrors the real case: Kindle window's DWM extended frame sits 1px
+        off-screen (region x=-1, width=1441 with bounds starting at 0), and we
+        keep the 1440px on-screen instead of failing the entire capture.
+        """
+        bounds = (0, 0, 3440, 1440)
+        region = ScreenRegion(x=-1, y=61, width=1441, height=984)
+
+        result = clamp_region_to_bounds(region, bounds)
+
+        assert result == ScreenRegion(x=0, y=61, width=1440, height=984)
+
+    def test_region_with_right_overhang_clamped(self):
+        """A region extending beyond the right edge is clamped."""
+        bounds = (0, 0, 1920, 1080)
+        region = ScreenRegion(x=1600, y=0, width=500, height=500)
+
+        result = clamp_region_to_bounds(region, bounds)
+
+        assert result == ScreenRegion(x=1600, y=0, width=320, height=500)
+
+    def test_region_with_bottom_overhang_clamped(self):
+        """A region extending beyond the bottom edge is clamped."""
+        bounds = (0, 0, 1920, 1080)
+        region = ScreenRegion(x=0, y=900, width=800, height=300)
+
+        result = clamp_region_to_bounds(region, bounds)
+
+        assert result == ScreenRegion(x=0, y=900, width=800, height=180)
+
+    def test_region_entirely_outside_bounds_raises(self):
+        """A region entirely outside bounds raises ValueError (window is off-screen)."""
+        bounds = (0, 0, 1920, 1080)
+        region = ScreenRegion(x=2000, y=2000, width=500, height=500)
+
+        with pytest.raises(ValueError):
+            clamp_region_to_bounds(region, bounds)
+
+    def test_region_on_negative_bounds_clamped_correctly(self):
+        """A region on a secondary monitor (negative bounds origin) is clamped."""
+        bounds = (-1280, 0, 3200, 1080)
+        region = ScreenRegion(x=-1200, y=20, width=640, height=480)
+
+        result = clamp_region_to_bounds(region, bounds)
+
+        # Region fully inside bounds, so returned unchanged
+        assert result == region
 
 
 class TestVirtualScreenBounds:

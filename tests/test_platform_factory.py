@@ -193,7 +193,41 @@ class TestCreateOcrEngine:
 class TestAutoScanRegion:
     """auto_scan_region(window) dispatches by sys.platform: win32 derives
     the region live from the window (calibrate optional there); any other
-    platform still requires a saved calibration (calibrate mandatory)."""
+    platform still requires a saved calibration (calibrate mandatory).
+
+    On win32, the derived region is clamped to the virtual screen bounds
+    (the DWM extended frame may overhang by ~1px, and mss can only capture
+    on-screen pixels)."""
+
+    def test_win32_returns_clamped_window_scan_region(self, monkeypatch):
+        """window.get_scan_region() result is clamped to virtual bounds
+        (DWM overhang: region x=-1 becomes x=0, width reduced by 1)."""
+        from kindle2pdf import screen_capturer_win as scw
+
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+        # Simulate real case: region with 1px left overhang
+        region_from_window = ScreenRegion(x=-1, y=61, width=1441, height=984)
+        fake_window = type("FakeWindow", (), {"get_scan_region": lambda self: region_from_window})()
+        # Virtual screen starts at x=0
+        monkeypatch.setattr(scw, "virtual_screen_bounds", lambda: (0, 0, 3440, 1440))
+
+        result = platform_factory.auto_scan_region(fake_window)
+
+        # Should be clamped to x=0, width=1440
+        assert result == ScreenRegion(x=0, y=61, width=1440, height=984)
+
+    def test_win32_fully_contained_region_unchanged(self, monkeypatch):
+        """A region fully contained by bounds is returned unchanged."""
+        from kindle2pdf import screen_capturer_win as scw
+
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+        region = ScreenRegion(x=100, y=100, width=1000, height=600)
+        fake_window = type("FakeWindow", (), {"get_scan_region": lambda self: region})()
+        monkeypatch.setattr(scw, "virtual_screen_bounds", lambda: (0, 0, 1920, 1080))
+
+        result = platform_factory.auto_scan_region(fake_window)
+
+        assert result == region
 
     def test_win32_none_scan_region_raises_runtime_error_naming_kindle(self, monkeypatch):
         """window.get_scan_region() returning None means the Kindle window

@@ -152,6 +152,10 @@ def auto_scan_region(window) -> ScreenRegion:
     this exclusion (and already has an easy way to calibrate visually), so
     calibrate stays mandatory there.
 
+    On win32, the derived region is clamped to the virtual screen bounds
+    (the DWM extended frame may extend ~1px beyond, and mss can only
+    capture on-screen pixels).
+
     Args:
         window: The window controller returned by create_window_controller().
             Expected to expose get_scan_region() on win32 (duck-typed, like
@@ -159,7 +163,7 @@ def auto_scan_region(window) -> ScreenRegion:
             not type-checked here).
 
     Returns:
-        The derived ScreenRegion on win32.
+        The derived ScreenRegion, clamped to the virtual screen bounds on win32.
 
     Raises:
         RuntimeError: On win32, if no Kindle window could be resolved (distinct
@@ -167,11 +171,16 @@ def auto_scan_region(window) -> ScreenRegion:
             any other platform, unconditionally (calibrate is required there).
     """
     if sys.platform == "win32":
+        from kindle2pdf import screen_capturer_win as _scw
+
         region = window.get_scan_region()
         if region is None:
             raise RuntimeError(
                 "Kindleウィンドウが見つかりません。Kindleを起動し書籍を開いてから実行してください。"
             )
+        # Clamp to virtual screen bounds: the DWM extended frame may overhang by ~1px,
+        # and mss can only capture pixels that are on-screen.
+        region = _scw.clamp_region_to_bounds(region, _scw.virtual_screen_bounds())
         return region
     raise RuntimeError("キャリブレーション未設定です。先に calibrate を実行してください。")
 
