@@ -190,6 +190,60 @@ class TestCreateOcrEngine:
             platform_factory.create_ocr_engine("bogus", PageMode.HORIZONTAL)
 
 
+class TestCreateOcrEngineQuality:
+    """create_ocr_engine's `quality` kwarg controls yomitoku's vertical
+    text_recognizer model on Windows (see windows_ocr._VERTICAL_RECOGNIZER_MODELS
+    for the speed/accuracy benchmark). Apple Vision has no equivalent knob,
+    so darwin ignores it entirely."""
+
+    def test_windows_default_quality_is_speed_parseq_small(self, monkeypatch):
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+
+        engine = platform_factory.create_ocr_engine("windows", PageMode.VERTICAL)
+
+        assert engine.vertical_model_name == "parseq-small"
+
+    def test_windows_quality_speed_maps_to_parseq_small(self, monkeypatch):
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+
+        engine = platform_factory.create_ocr_engine(
+            "windows", PageMode.VERTICAL, quality="speed"
+        )
+
+        assert engine.vertical_model_name == "parseq-small"
+
+    def test_windows_quality_accuracy_maps_to_parseq_large(self, monkeypatch):
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+
+        engine = platform_factory.create_ocr_engine(
+            "windows", PageMode.VERTICAL, quality="accuracy"
+        )
+
+        assert engine.vertical_model_name == "parseq-large-v4_1"
+
+    def test_windows_invalid_quality_raises_value_error(self, monkeypatch):
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+
+        with pytest.raises(ValueError, match="quality"):
+            platform_factory.create_ocr_engine(
+                "windows", PageMode.VERTICAL, quality="bogus"
+            )
+
+    def test_darwin_ignores_quality_without_error(self, monkeypatch):
+        """Apple Vision has no accuracy/speed knob equivalent to yomitoku's
+        recognizer models, so an (even invalid) quality value must not raise
+        on darwin -- it is simply not applicable there."""
+        monkeypatch.setattr(platform_factory.sys, "platform", "darwin")
+
+        from kindle2pdf.ocr.apple_vision import AppleVisionEngine
+
+        engine = platform_factory.create_ocr_engine(
+            "apple", PageMode.HORIZONTAL, quality="bogus"
+        )
+
+        assert isinstance(engine, AppleVisionEngine)
+
+
 class TestAutoScanRegion:
     """auto_scan_region(window) dispatches by sys.platform: win32 derives
     the region live from the window (calibrate optional there); any other

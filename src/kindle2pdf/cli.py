@@ -256,6 +256,17 @@ def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
     ),
 )
 @click.option(
+    "--ocr-quality",
+    type=click.Choice(["speed", "accuracy"]),
+    default="speed",
+    show_default=True,
+    help=(
+        "縦書きOCR(yomitoku)の速度/精度バランス。"
+        "speed=約5秒/ページ(parseq-small)、accuracy=約40秒/ページ(旧既定モデル)。"
+        "Windowsの縦書きでのみ有効、macOSでは無視される。"
+    ),
+)
+@click.option(
     "--optimize/--no-optimize",
     default=True,
     show_default=True,
@@ -314,6 +325,7 @@ def run(
     stop_after: int,
     diff_threshold: float,
     ocr: str,
+    ocr_quality: str,
     optimize: bool,
     max_width: int | None,
     grayscale: bool,
@@ -347,7 +359,7 @@ def run(
     # unsupported --ocr/platform combination (e.g. --ocr apple on Windows)
     # fails fast with a clean error instead of after already stealing focus.
     try:
-        ocr_engine = create_ocr_engine(ocr, PageMode(mode))
+        ocr_engine = create_ocr_engine(ocr, PageMode(mode), quality=ocr_quality)
     except ValueError as e:
         raise click.ClickException(str(e)) from e
 

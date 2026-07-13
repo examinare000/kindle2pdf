@@ -90,7 +90,7 @@ def create_window_controller():
     raise RuntimeError(f"サポートされていないプラットフォームです: {sys.platform}")
 
 
-def create_ocr_engine(name: str, mode: PageMode) -> OcrEngine:
+def create_ocr_engine(name: str, mode: PageMode, quality: str = "speed") -> OcrEngine:
     """Create the OCR engine implementation for the given name and platform.
 
     Args:
@@ -99,16 +99,24 @@ def create_ocr_engine(name: str, mode: PageMode) -> OcrEngine:
             preflights yomitoku's availability (see below) before returning,
             since WindowsOcrEngine itself dispatches winocr/yomitoku lazily
             per recognize() call rather than at construction time.
+        quality: "speed" (default) or "accuracy", selecting yomitoku's
+            VERTICAL text_recognizer model on Windows via
+            `windows_ocr._VERTICAL_RECOGNIZER_MODELS` (see that mapping's
+            comment for the benchmark: "speed" is ~8x faster with comparable
+            overall accuracy). Ignored on macOS/"apple" -- Apple Vision/
+            LiveText has no equivalent speed/accuracy knob to switch.
 
     Returns:
         An OcrEngine instance matching name.
 
     Raises:
         ValueError: If name does not match the running platform (e.g. "apple"
-            on Windows), name is not a recognized engine name, or name is
+            on Windows), name is not a recognized engine name, name is
             "windows" + mode is VERTICAL but yomitoku is not installed (the
-            `vertical-win` extra was not synced). Each message names the
-            correct fix (a different `--ocr` value, or the extra to sync).
+            `vertical-win` extra was not synced), or (name == "windows")
+            quality is not "speed"/"accuracy". Each message names the
+            correct fix (a different `--ocr`/`--ocr-quality` value, or the
+            extra to sync).
     """
     if name == "apple":
         if sys.platform == "darwin":
@@ -121,6 +129,13 @@ def create_ocr_engine(name: str, mode: PageMode) -> OcrEngine:
 
     if name == "windows":
         if sys.platform == "win32":
+            from kindle2pdf.ocr.windows_ocr import _VERTICAL_RECOGNIZER_MODELS
+
+            if quality not in _VERTICAL_RECOGNIZER_MODELS:
+                raise ValueError(
+                    f"不明な --ocr-quality です: {quality!r}"
+                    "（speed / accuracy のいずれかを指定してください）。"
+                )
             # Preflight yomitoku's availability before returning the engine
             # (rather than letting the first VERTICAL recognize() call
             # discover it missing), so a missing optional dependency fails
@@ -134,7 +149,9 @@ def create_ocr_engine(name: str, mode: PageMode) -> OcrEngine:
                 )
             from kindle2pdf.ocr.windows_ocr import WindowsOcrEngine
 
-            return WindowsOcrEngine()
+            return WindowsOcrEngine(
+                vertical_model_name=_VERTICAL_RECOGNIZER_MODELS[quality]
+            )
         raise ValueError(
             "「windows」OCRエンジンはWindows専用です。macOSでは --ocr apple を指定してください。"
         )

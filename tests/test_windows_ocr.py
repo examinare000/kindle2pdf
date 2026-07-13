@@ -230,7 +230,7 @@ class TestRecognizeYomitokuRawDispatch:
         fake_module = types.ModuleType("yomitoku")
         fake_module.OCR = FakeOCR
         monkeypatch.setitem(sys.modules, "yomitoku", fake_module)
-        monkeypatch.setattr(windows_ocr, "_yomitoku_analyzer", None)
+        monkeypatch.setattr(windows_ocr, "_yomitoku_analyzers", {})
 
         return constructed, call_args
 
@@ -241,31 +241,53 @@ class TestRecognizeYomitokuRawDispatch:
         self._install_fake_yomitoku(monkeypatch, words=fake_words)
         image = Image.new("RGB", (100, 100))
 
-        raw = windows_ocr._recognize_yomitoku_raw(image)
+        raw = windows_ocr._recognize_yomitoku_raw(image, "parseq-small")
 
         assert raw == [("縦書き", [(10, 10), (40, 10), (40, 60), (10, 60)], 0.9)]
 
-    def test_constructs_analyzer_with_cpu_device(self, monkeypatch):
+    def test_constructs_analyzer_with_cpu_device_and_model_name(self, monkeypatch):
         """yomitoku.OCR's own default device is "cuda"; this Windows
         deployment ships CPU-only torch wheels, so device="cpu" must be
-        passed explicitly or construction/inference would fail outright."""
+        passed explicitly or construction/inference would fail outright.
+        model_name is passed via configs.text_recognizer.model_name so the
+        caller (WindowsOcrEngine's vertical_model_name) controls which
+        recognizer weights are loaded -- see _VERTICAL_RECOGNIZER_MODELS."""
         constructed, _calls = self._install_fake_yomitoku(monkeypatch, words=[])
         image = Image.new("RGB", (10, 10))
 
-        windows_ocr._recognize_yomitoku_raw(image)
+        windows_ocr._recognize_yomitoku_raw(image, "parseq-small")
 
-        assert constructed == [{"device": "cpu"}]
+        assert constructed == [
+            {
+                "device": "cpu",
+                "configs": {"text_recognizer": {"model_name": "parseq-small"}},
+            }
+        ]
 
-    def test_analyzer_instance_is_cached_across_calls(self, monkeypatch):
+    def test_analyzer_instance_is_cached_across_calls_with_same_model(self, monkeypatch):
         """Model loading is expensive -- the analyzer must be constructed
-        once and reused, not rebuilt per page."""
+        once per model name and reused, not rebuilt per page."""
         constructed, _calls = self._install_fake_yomitoku(monkeypatch, words=[])
         image = Image.new("RGB", (10, 10))
 
-        windows_ocr._recognize_yomitoku_raw(image)
-        windows_ocr._recognize_yomitoku_raw(image)
+        windows_ocr._recognize_yomitoku_raw(image, "parseq-small")
+        windows_ocr._recognize_yomitoku_raw(image, "parseq-small")
 
         assert len(constructed) == 1
+
+    def test_different_model_names_construct_separate_cached_analyzers(self, monkeypatch):
+        """Caching must be keyed by model_name, not a single slot -- otherwise
+        switching --ocr-quality speed<->accuracy mid-process (e.g. across
+        separate CLI invocations sharing a long-lived process) would silently
+        keep returning the first-loaded model instead of the requested one."""
+        constructed, _calls = self._install_fake_yomitoku(monkeypatch, words=[])
+        image = Image.new("RGB", (10, 10))
+
+        windows_ocr._recognize_yomitoku_raw(image, "parseq-small")
+        windows_ocr._recognize_yomitoku_raw(image, "parseq-large-v4_1")
+        windows_ocr._recognize_yomitoku_raw(image, "parseq-small")
+
+        assert len(constructed) == 2
 
     def test_pil_image_converted_to_bgr_numpy_array(self, monkeypatch):
         """yomitoku.OCR.__call__ expects a cv2-style BGR numpy array, not a
@@ -276,7 +298,7 @@ class TestRecognizeYomitokuRawDispatch:
         image = Image.new("RGB", (2, 2))
         image.putpixel((0, 0), (10, 20, 30))
 
-        windows_ocr._recognize_yomitoku_raw(image)
+        windows_ocr._recognize_yomitoku_raw(image, "parseq-small")
 
         assert len(calls) == 1
         received = calls[0]
@@ -290,11 +312,11 @@ class TestRecognizeYomitokuRawDispatch:
         optional, torch-heavy extra), import failure must become an
         actionable RuntimeError, not a raw ImportError/ModuleNotFoundError."""
         monkeypatch.setitem(sys.modules, "yomitoku", None)
-        monkeypatch.setattr(windows_ocr, "_yomitoku_analyzer", None)
+        monkeypatch.setattr(windows_ocr, "_yomitoku_analyzers", {})
         image = Image.new("RGB", (10, 10))
 
         with pytest.raises(RuntimeError, match="vertical-win"):
-            windows_ocr._recognize_yomitoku_raw(image)
+            windows_ocr._recognize_yomitoku_raw(image, "parseq-small")
 
 
 class TestWindowsOcrEngine:
@@ -309,6 +331,18 @@ class TestWindowsOcrEngine:
         engine = WindowsOcrEngine(language="en")
         assert engine.language == "en"
 
+    def test_init_default_vertical_model_name_is_parseq_small(self):
+        """Default favors speed (~5s/page total) over the old high-accuracy
+        default (~40s/page); see _VERTICAL_RECOGNIZER_MODELS for the
+        benchmark backing this choice."""
+        engine = WindowsOcrEngine()
+        assert engine.vertical_model_name == "parseq-small"
+
+    def test_init_custom_vertical_model_name(self):
+        """--ocr-quality accuracy opts back into the old high-accuracy model."""
+        engine = WindowsOcrEngine(vertical_model_name="parseq-large-v4_1")
+        assert engine.vertical_model_name == "parseq-large-v4_1"
+
     def test_horizontal_dispatches_to_winocr_only(self, monkeypatch):
         winocr_calls = []
         yomitoku_calls = []
@@ -321,7 +355,7 @@ class TestWindowsOcrEngine:
         monkeypatch.setattr(
             windows_ocr,
             "_recognize_yomitoku_raw",
-            lambda image: yomitoku_calls.append(image) or [],
+            lambda image, model_name: yomitoku_calls.append((image, model_name)) or [],
         )
         engine = WindowsOcrEngine(language="en")
         image = Image.new("RGB", (10, 10))
@@ -343,7 +377,7 @@ class TestWindowsOcrEngine:
         monkeypatch.setattr(
             windows_ocr,
             "_recognize_yomitoku_raw",
-            lambda image: yomitoku_calls.append(image)
+            lambda image, model_name: yomitoku_calls.append((image, model_name))
             or [("縦", [(0, 0), (10, 0), (10, 10), (0, 10)], 1.0)],
         )
         engine = WindowsOcrEngine()
@@ -352,8 +386,25 @@ class TestWindowsOcrEngine:
         result = engine.recognize(image, PageMode.VERTICAL)
 
         assert [w.text for w in result.words] == ["縦"]
-        assert yomitoku_calls == [image]
+        assert yomitoku_calls == [(image, "parseq-small")]
         assert winocr_calls == []
+
+    def test_vertical_passes_custom_vertical_model_name_through(self, monkeypatch):
+        """recognize() must forward the engine's configured
+        vertical_model_name to the yomitoku glue, not a hardcoded default --
+        otherwise --ocr-quality accuracy would have no effect."""
+        yomitoku_calls = []
+        monkeypatch.setattr(
+            windows_ocr,
+            "_recognize_yomitoku_raw",
+            lambda image, model_name: yomitoku_calls.append((image, model_name)) or [],
+        )
+        engine = WindowsOcrEngine(vertical_model_name="parseq-large-v4_1")
+        image = Image.new("RGB", (10, 10))
+
+        engine.recognize(image, PageMode.VERTICAL)
+
+        assert yomitoku_calls == [(image, "parseq-large-v4_1")]
 
     def test_result_is_sorted_into_reading_order(self, monkeypatch):
         """recognize() must run the shared sort_reading_order, not just
@@ -363,7 +414,7 @@ class TestWindowsOcrEngine:
         monkeypatch.setattr(
             windows_ocr,
             "_recognize_yomitoku_raw",
-            lambda image: [
+            lambda image, model_name: [
                 ("left", [(10, 10), (30, 10), (30, 30), (10, 30)], 1.0),
                 ("right", [(200, 10), (220, 10), (220, 30), (200, 30)], 1.0),
             ],

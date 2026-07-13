@@ -214,7 +214,9 @@ class TestRunCommandCalibrationGate:
             {"get_window_title": lambda self: "本", "activate": lambda self: None},
         )()
         monkeypatch.setattr("kindle2pdf.cli.create_window_controller", lambda: fake_window)
-        monkeypatch.setattr("kindle2pdf.cli.create_ocr_engine", lambda name, mode: object())
+        monkeypatch.setattr(
+            "kindle2pdf.cli.create_ocr_engine", lambda name, mode, quality="speed": object()
+        )
 
         result = runner.invoke(
             cli, ["run", "--mode", "vertical", "--config", str(config_path)]
@@ -567,6 +569,92 @@ class TestRunCommandOcrPlatformDispatch:
         assert "Traceback" not in result.output
         assert "ValueError" not in result.output
         assert "windows" in result.output
+
+
+class TestRunCommandOcrQuality:
+    """--ocr-quality controls yomitoku's vertical text_recognizer model on
+    Windows (create_ocr_engine's `quality` kwarg); see
+    windows_ocr._VERTICAL_RECOGNIZER_MODELS for the speed/accuracy benchmark
+    backing the default."""
+
+    def test_ocr_quality_invalid_choice_rejected(self, tmp_path):
+        """--ocr-quality is restricted to click.Choice(["speed", "accuracy"])."""
+        config_path = tmp_path / "calibration.json"
+        runner = CliRunner()
+
+        result = runner.invoke(
+            cli,
+            [
+                "run",
+                "--mode",
+                "vertical",
+                "--ocr-quality",
+                "bogus",
+                "--config",
+                str(config_path),
+            ],
+        )
+
+        assert result.exit_code != 0
+
+    def test_default_ocr_quality_is_speed(self, tmp_path):
+        """With --ocr-quality omitted, create_ocr_engine receives quality="speed"."""
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        try:
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code == 0, result.output
+        assert mocks["ocr"].call_args.kwargs["quality"] == "speed"
+
+    def test_ocr_quality_accuracy_reaches_create_ocr_engine(self, tmp_path):
+        """--ocr-quality accuracy must reach create_ocr_engine's quality kwarg,
+        opting back into yomitoku's old high-accuracy default model."""
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        try:
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--ocr-quality",
+                    "accuracy",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code == 0, result.output
+        assert mocks["ocr"].call_args.kwargs["quality"] == "accuracy"
 
 
 class TestRunCommandFactoryErrorHandling:

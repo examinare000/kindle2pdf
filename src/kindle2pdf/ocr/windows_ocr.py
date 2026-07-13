@@ -27,18 +27,19 @@ guesswork:
   cmd` uses a string literal for `cmd`, not an f-string), so this module
   does not relay that message and instead names the actually-requested
   language.
-- yomitoku==0.13.0 (NOT installed in this environment -- the `vertical-win`
-  extra is deliberately not synced here, per plan): `from yomitoku import OCR`;
-  `OCR(device=...)` -- note the constructor's own default device is "cuda",
-  which would fail outright on this CPU-only Windows deployment, so device
-  must be passed explicitly; `analyzer(bgr_ndarray)` returns
-  `(OCRSchema, vis)`, where `OCRSchema.words: list[WordPrediction]` and each
-  WordPrediction has `.points` (4 [x, y] int pairs, a quad), `.content`
-  (str), and `.rec_score` (float). This shape was confirmed by reading
-  yomitoku's pinned GitHub source (schemas/document_analyzer.py, ocr.py) --
-  not by running it -- so real end-to-end recognition accuracy against an
-  actual vertical Kindle page remains 実機検証対象 (see feature spec
-  checklist item 8).
+- yomitoku==0.13.0: `from yomitoku import OCR`; `OCR(device=..., configs=...)`
+  -- note the constructor's own default device is "cuda", which would fail
+  outright on this CPU-only Windows deployment, so device must be passed
+  explicitly; `configs={"text_recognizer": {"model_name": ...}}` selects the
+  text_recognizer weights (see _VERTICAL_RECOGNIZER_MODELS -- WindowsOcrEngine's
+  vertical_model_name, in turn driven by the CLI's --ocr-quality, controls
+  this). `analyzer(bgr_ndarray)` returns `(OCRSchema, vis)`, where
+  `OCRSchema.words: list[WordPrediction]` and each WordPrediction has
+  `.points` (4 [x, y] int pairs, a quad), `.content` (str), and `.rec_score`
+  (float). This shape was confirmed by reading yomitoku's pinned GitHub
+  source (schemas/document_analyzer.py, ocr.py) and by real recognition
+  runs against actual vertical Kindle pages (see _VERTICAL_RECOGNIZER_MODELS'
+  benchmark comment).
 """
 
 from PIL import Image
@@ -49,13 +50,39 @@ from kindle2pdf.ocr.reading_order import sort_reading_order
 
 _DEFAULT_LANGUAGE = "ja"
 
-# Module-level yomitoku analyzer instance, created lazily on first VERTICAL
-# recognize() call. Constructing OCR() loads ONNX detector/recognizer
+# yomitoku text_recognizer model choices for VERTICAL pages, selected by
+# --ocr-quality via WindowsOcrEngine's vertical_model_name.
+#
+# Benchmarked 2026-07-13 on this machine against a real Kindle vertical body
+# page (1441x984, CPU torch 2.13.0+cpu, 12 logical cores):
+# - "parseq-large-v4_1" (yomitoku's own default): TextRecognizer ~40s/page
+#   (TextDetector ~3s) -- too slow for large books on CPU-only hardware.
+# - "parseq-small": TextRecognizer ~2s/page (~5s/page total), ~8x faster.
+#   Accuracy on a dense 34-line body page was comparable to parseq-large-v4_1
+#   overall, though the two models err on different lines (parseq-small got
+#   39歳/6000万人/蛮族/ピウス right where parseq-large-v4_1 was wrong, and
+#   vice versa for 五賢帝/瞑想/軍隊) -- neither is uniformly more accurate.
+# - "parseq-tiny" (yomitoku's official --lite recognizer) was REJECTED:
+#   its max_label_length=50 truncates the long (~60-char) lines common in
+#   vertical Kindle prose, catastrophically dropping content.
+# - Converting text_detector to ONNX (infer_onnx=True) was also REJECTED:
+#   on this torch/onnx stack, torch.onnx's version_converter raises
+#   "No Adapter To Version 17 for Resize" (plus a separate cp932
+#   UnicodeEncodeError from torch's verbose print unless PYTHONUTF8=1).
+_VERTICAL_RECOGNIZER_MODELS = {
+    "speed": "parseq-small",
+    "accuracy": "parseq-large-v4_1",
+}
+
+# Module-level yomitoku analyzer instances, created lazily on first VERTICAL
+# recognize() call and cached per model_name (not a single slot): switching
+# --ocr-quality mid-process must not silently keep returning the
+# first-loaded model. Constructing OCR() loads ONNX detector/recognizer
 # weights (downloaded from the HF hub on first use) -- expensive versus a
-# single inference call -- so it is created once and reused across every
-# vertical page in a run, mirroring screen_capturer_win.py's mss.MSS()
-# instance caching for the same reason.
-_yomitoku_analyzer = None
+# single inference call -- so each model is loaded at most once per process
+# and reused across every vertical page in a run, mirroring
+# screen_capturer_win.py's mss.MSS() instance caching for the same reason.
+_yomitoku_analyzers: dict = {}
 
 
 def winocr_lines_to_words(
@@ -178,7 +205,7 @@ def _recognize_winocr_raw(
 
 
 def _recognize_yomitoku_raw(
-    image: Image.Image,
+    image: Image.Image, model_name: str
 ) -> list[tuple[str, list[tuple[int, int]], float]]:
     """Run yomitoku and return raw per-word (content, quad, rec_score) data.
 
@@ -190,6 +217,8 @@ def _recognize_yomitoku_raw(
 
     Args:
         image: PIL Image to recognize.
+        model_name: yomitoku text_recognizer model name (e.g. "parseq-small"
+            or "parseq-large-v4_1"; see _VERTICAL_RECOGNIZER_MODELS).
 
     Returns:
         List of (content, quad, rec_score) tuples. quad is 4 (x, y) int
@@ -207,13 +236,16 @@ def _recognize_yomitoku_raw(
             "`uv sync --extra vertical-win` を実行してください。"
         ) from e
 
-    global _yomitoku_analyzer
-    if _yomitoku_analyzer is None:
+    analyzer = _yomitoku_analyzers.get(model_name)
+    if analyzer is None:
         # device="cpu" is explicit: yomitoku.OCR's own default is "cuda",
         # which would fail outright on this CPU-only Windows deployment
         # (torch's PyPI Windows wheels have no CUDA toolkit bundled/expected
         # here; see pyproject.toml's vertical-win extra notes).
-        _yomitoku_analyzer = OCR(device="cpu")
+        analyzer = OCR(
+            configs={"text_recognizer": {"model_name": model_name}}, device="cpu"
+        )
+        _yomitoku_analyzers[model_name] = analyzer
 
     # yomitoku.OCR.__call__ expects a cv2-style BGR numpy array (confirmed
     # against yomitoku's ocr.py source: "img (np.ndarray): cv2 image(BGR)"),
@@ -221,7 +253,7 @@ def _recognize_yomitoku_raw(
     rgb_array = np.array(image.convert("RGB"))
     bgr_array = rgb_array[:, :, ::-1]
 
-    results, _vis = _yomitoku_analyzer(bgr_array)
+    results, _vis = analyzer(bgr_array)
 
     return [
         (word.content, [(int(x), int(y)) for x, y in word.points], word.rec_score)
@@ -232,15 +264,25 @@ def _recognize_yomitoku_raw(
 class WindowsOcrEngine(OcrEngine):
     """OCR engine backed by winocr (HORIZONTAL) and yomitoku (VERTICAL)."""
 
-    def __init__(self, language: str = _DEFAULT_LANGUAGE) -> None:
+    def __init__(
+        self,
+        language: str = _DEFAULT_LANGUAGE,
+        vertical_model_name: str = _VERTICAL_RECOGNIZER_MODELS["speed"],
+    ) -> None:
         """Initialize the engine.
 
         Args:
             language: winocr language tag used for HORIZONTAL pages.
                 Defaults to Japanese. Not used for VERTICAL pages (yomitoku
                 is Japanese-specialized and takes no language parameter).
+            vertical_model_name: yomitoku text_recognizer model name used for
+                VERTICAL pages. Defaults to "parseq-small" (the "speed"
+                choice in _VERTICAL_RECOGNIZER_MODELS, ~5s/page total vs.
+                ~40s/page for the old "accuracy" default) -- see that
+                mapping's comment for the benchmark backing this default.
         """
         self.language = language
+        self.vertical_model_name = vertical_model_name
 
     def recognize(self, image: Image.Image, mode: PageMode) -> OcrResult:
         """Recognize text in an image using winocr or yomitoku, in reading order.
@@ -255,7 +297,7 @@ class WindowsOcrEngine(OcrEngine):
             into natural reading order for the given mode.
         """
         if mode == PageMode.VERTICAL:
-            raw_items = _recognize_yomitoku_raw(image)
+            raw_items = _recognize_yomitoku_raw(image, self.vertical_model_name)
             words = yomitoku_items_to_words(raw_items)
         else:
             raw_words = _recognize_winocr_raw(image, self.language)
