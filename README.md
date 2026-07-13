@@ -35,7 +35,7 @@ PDF は全文検索・引用・AI サービス（NotebookLM 等）への読み�
 | 対象アプリ | Kindle for Mac | Kindle for PC 2.x / Microsoft Store 版 Amazon Kindle アプリ（両方とも `Kindle.exe` の通常 Win32 ウィンドウで同一検出、実機検証済み） |
 | Python | 3.12 以上 | 3.12 以上 |
 | パッケージ管理 | [uv](https://docs.astral.sh/uv/) | [uv](https://docs.astral.sh/uv/) |
-| OCR エンジン | Apple Vision（横書き）/ LiveText（縦書き） | winocr（横書き）/ yomitoku（縦書き。CPU では約 40 秒/ページと低速、実測値） |
+| OCR エンジン | Apple Vision（横書き）/ LiveText（縦書き） | winocr（横書き）/ yomitoku（縦書き。既定 `--ocr-quality speed` で CPU 実測約 5 秒/ページ、`--ocr-quality accuracy` で旧モデルに切替可能・約 40 秒/ページ） |
 | 外部ツール | `cliclick`（クリック送り `--turn click` を使う場合のみ。`brew install cliclick`） | 不要 |
 | 権限 | 実行元ターミナルに **画面収録**（Quartz ネイティブキャプチャ用）と **アクセシビリティ**（キー送出/クリック）を許可（TCC） | 不要（Windows には TCC 相当のプリフライト確認機構がない） |
 | 追加要件 | — | 日本語 OCR 言語パック（`Add-WindowsCapability`。詳細は運用文書）。縦書きは `--extra vertical-win`（torch 込みで数 GB）。`--title` の明示指定を推奨（詳細は運用文書） |

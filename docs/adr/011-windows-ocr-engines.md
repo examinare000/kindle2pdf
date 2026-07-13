@@ -99,6 +99,44 @@ yomitoku（縦書き）の両パスの動作を確認した。
   `docs/operations/setup-and-usage.md` 「Windows (Kindle for PC)」節を参照）。
 - winocr での日本語横書き認識は、開発機・実機検証の両方で実際に動作確認済み。
 
+## 追加決定: 縦書き認識モデルの既定を parseq-small へ（2026-07-13）
+
+### 背景
+
+実機検証で確認した yomitoku の CPU 実測 約40秒/ページ（本 ADR「実機検証」節）は、
+長編の縦書き書籍を通しでスキャンする実運用には遅すぎる。ページ内訳を計測すると
+TextDetector が約3秒、TextRecognizer が約40秒と、認識器（recognizer）側がボトルネック
+だったため、text_recognizer のモデルだけを差し替える案を検討した。
+
+### 検討した選択肢
+
+| 選択肢 | ベンチ結果 | 却下/採用理由 |
+|--------|-----------|---------------|
+| parseq-large-v4_1 継続（yomitoku既定） | TextRecognizer 約40秒/ページ | 精度は高いが実務上遅すぎる |
+| **parseq-small（採用）** | TextRecognizer 約2秒/ページ（合計約5秒/ページ、約8倍高速化）。34行の本文ページで精度は互角（parseq-smallが39歳/6000万人/蛮族/ピウスを正しく認識・parseq-large-v4_1が誤り、逆に五賢帝/瞑想/軍隊はparseq-large-v4_1が正しくparseq-smallが誤り、という双方向の誤り） | 速度と精度のバランスが最良。既定に採用 |
+| parseq-tiny（yomitoku公式 `--lite`） | 検証したところ致命的破綻 | `max_label_length=50` により縦書き特有の長い行（約60文字）が途中で切り捨てられる。却下 |
+| text_detector の ONNX 化（`infer_onnx=True`） | 検証したところ変換失敗 | この torch/onnx 構成では `torch.onnx` の version_converter が `RuntimeError: No Adapter To Version 17 for Resize` を送出し変換不能。加えて `PYTHONUTF8=1` 未設定時は torch の詳細出力で `cp932` の `UnicodeEncodeError` も発生。却下 |
+
+### 決定
+
+`WindowsOcrEngine` の VERTICAL 認識モデルの既定を **speed（parseq-small）** とする。
+旧来の高精度モデル（parseq-large-v4_1）が必要な場合は CLI の `run --ocr-quality accuracy`
+で明示的にオプトインできるようにする（`--ocr-quality` 未指定時は既定で speed）。
+マッピングは `ocr/windows_ocr._VERTICAL_RECOGNIZER_MODELS = {"speed": "parseq-small",
+"accuracy": "parseq-large-v4_1"}` として実装し、`platform_factory.create_ocr_engine`
+の `quality` 引数（"speed"/"accuracy"）経由で選択する。macOS（Apple Vision/LiveText）
+には対応する速度/精度の切り替え機構が無いため `quality` は無視される。
+
+### 結果（影響）
+
+- 縦書き OCR が約8倍高速化（約40秒/ページ → 約5秒/ページ）し、長編書籍のスキャンが
+  実用的な所要時間に収まるようになった。
+- 精度はモデル間でほぼ互角だが、誤り方（どの行を誤認識するか）が異なる。高精度が
+  必要な用途（誤字を最小化したい等）では `--ocr-quality accuracy` で旧モデルに切り替え可能。
+- yomitoku の解析器キャッシュはモデル名ごとの辞書（`_yomitoku_analyzers: dict`）に変更。
+  プロセス内で speed/accuracy を切り替えても、モデルごとに1回だけロードし正しいインスタンス
+  を返す（旧: モデル名を区別しない単一スロットキャッシュだった）。
+
 ## 参考資料
 
 - ADR-001（OCR エンジンに Apple Vision を採用）
