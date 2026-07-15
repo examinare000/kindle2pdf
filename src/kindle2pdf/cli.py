@@ -8,6 +8,7 @@ capture region) and `run` (drive the capture -> OCR -> PDF pipeline).
 
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -26,6 +27,8 @@ from kindle2pdf.models import (
     TurnMethod,
 )
 from kindle2pdf.ocr.apple_vision import AppleVisionEngine
+from kindle2pdf.ocr.base import OcrEngine
+from kindle2pdf.ocr.ndl import DEFAULT_NDLOCR_COMMAND, NdlOcrEngine
 from kindle2pdf.orchestrator import Orchestrator
 from kindle2pdf.page_detector import PageDetector
 from kindle2pdf.pdf_writer import PdfWriter, compact_pdf
@@ -119,6 +122,36 @@ def sanitize_filename(name: str) -> str:
     sanitized = sanitized[:_MAX_FILENAME_LENGTH]
 
     return sanitized if sanitized else "book"
+
+
+def _create_ocr_engine(ocr: str) -> OcrEngine:
+    """Instantiate the OCR engine selected via --ocr.
+
+    NDLOCR-Lite is an external CLI (unlike AppleVisionEngine, which calls
+    into ocrmac in-process), so its availability is checked eagerly here --
+    before capture starts -- rather than discovered minutes into a run when
+    the first recognize() call fails. --ocr's click.Choice already rejects
+    any value other than "apple"/"ndl", so no further validation is needed
+    here.
+
+    Args:
+        ocr: "apple" or "ndl".
+
+    Returns:
+        The constructed OcrEngine.
+
+    Raises:
+        click.ClickException: If ocr == "ndl" and the ndlocr-lite executable
+            is not found on PATH.
+    """
+    if ocr == "ndl":
+        if shutil.which(DEFAULT_NDLOCR_COMMAND) is None:
+            raise click.ClickException(
+                "NDLOCR-Lite が見つかりません。"
+                "`uv tool install git+https://github.com/ndl-lab/ndlocr-lite` で導入してください。"
+            )
+        return NdlOcrEngine()
+    return AppleVisionEngine()
 
 
 @click.group()
@@ -217,7 +250,13 @@ def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
     show_default=True,
     help="ページ差分判定のしきい値（0.0-1.0、タイル最大差分比率）。",
 )
-@click.option("--ocr", default="apple", show_default=True, help="使用するOCRエンジン。")
+@click.option(
+    "--ocr",
+    type=click.Choice(["apple", "ndl"]),
+    default="apple",
+    show_default=True,
+    help="使用するOCRエンジン（apple: Apple Vision / ocrmac、ndl: NDLOCR-Lite 外部CLI）。",
+)
 @click.option(
     "--optimize/--no-optimize",
     default=True,
@@ -345,7 +384,7 @@ def run(
     checkpoint = Checkpoint(output_dir_path / f".{sanitized_title}.checkpoint.json")
     capturer = ScreenCapturer()
     detector = PageDetector(threshold=diff_threshold)
-    ocr_engine = AppleVisionEngine()
+    ocr_engine = _create_ocr_engine(ocr)
     optimizer = ImageOptimizer()
 
     orchestrator = Orchestrator(

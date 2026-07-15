@@ -347,6 +347,18 @@ class TestRunCommandValidation:
 
         assert result.exit_code != 0
 
+    def test_invalid_ocr_choice_rejected(self, tmp_path):
+        """--ocr only accepts "apple"/"ndl"; anything else is a usage error."""
+        config_path = tmp_path / "calibration.json"
+        runner = CliRunner()
+
+        result = runner.invoke(
+            cli,
+            ["run", "--mode", "horizontal", "--ocr", "bogus", "--config", str(config_path)],
+        )
+
+        assert result.exit_code != 0
+
     def test_click_turn_without_click_point_fails(self, tmp_path):
         config_path = tmp_path / "calibration.json"
         _save_calibration(config_path)
@@ -609,12 +621,22 @@ class TestRunCommandWiring:
         """Non-default max_pages/stop_after/diff_threshold/ocr must be wired to RunConfig.
 
         Also verifies that PageDetector is initialized with the custom threshold.
+
+        --ocr uses "ndl" (rather than an arbitrary placeholder string) because
+        --ocr is now a click.Choice restricted to "apple"/"ndl"; the ndl path
+        also requires stubbing out its eager `ndlocr-lite` presence check
+        (shutil.which) so this test's outcome does not depend on whether
+        NDLOCR-Lite happens to be installed on the machine running the suite.
         """
         config_path = tmp_path / "calibration.json"
         _save_calibration(config_path)
         output_dir = tmp_path / "output"
 
         patches = _patch_run_collaborators()
+        patches["ndl_engine"] = patch("kindle2pdf.cli.NdlOcrEngine")
+        patches["which"] = patch(
+            "kindle2pdf.cli.shutil.which", return_value="/usr/local/bin/ndlocr-lite"
+        )
         mocks = {name: p.start() for name, p in patches.items()}
         try:
             runner = CliRunner()
@@ -633,7 +655,7 @@ class TestRunCommandWiring:
                     "--diff-threshold",
                     "0.1",
                     "--ocr",
-                    "custom",
+                    "ndl",
                     "--output-dir",
                     str(output_dir),
                     "--config",
@@ -651,7 +673,7 @@ class TestRunCommandWiring:
         assert run_config.max_pages == 50
         assert run_config.stop_after == 3
         assert run_config.diff_threshold == 0.1
-        assert run_config.ocr == "custom"
+        assert run_config.ocr == "ndl"
 
         # Verify PageDetector was initialized with the custom threshold
         mocks["detector"].assert_called_once_with(threshold=0.1)
@@ -724,6 +746,89 @@ class TestRunCommandWiring:
         assert result.exit_code == 0, result.output
         run_config = mocks["orchestrator"].return_value.run.call_args[0][0]
         assert run_config.optimize.enabled is False
+
+
+class TestRunCommandOcrSelection:
+    """--ocr ndl must eagerly gate on ndlocr-lite's presence before capture
+    starts, and wire NdlOcrEngine (not AppleVisionEngine) into Orchestrator
+    when available."""
+
+    def test_ndl_missing_executable_fails_before_capture(self, tmp_path):
+        """Missing ndlocr-lite must raise a clean CLI error, with capture
+        never attempted (Orchestrator.run must not be called)."""
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        patches["which"] = patch("kindle2pdf.cli.shutil.which", return_value=None)
+        mocks = {name: p.start() for name, p in patches.items()}
+        try:
+            runner = CliRunner()
+            result = runner.invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "horizontal",
+                    "--title",
+                    "本",
+                    "--ocr",
+                    "ndl",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code != 0
+        assert "NDLOCR-Lite" in result.output
+        mocks["orchestrator"].return_value.run.assert_not_called()
+
+    def test_ndl_available_wires_ndl_engine_into_orchestrator(self, tmp_path):
+        """--ocr ndl with ndlocr-lite available constructs NdlOcrEngine and
+        passes it (not AppleVisionEngine) to Orchestrator."""
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        patches["ndl_engine"] = patch("kindle2pdf.cli.NdlOcrEngine")
+        patches["which"] = patch(
+            "kindle2pdf.cli.shutil.which", return_value="/usr/local/bin/ndlocr-lite"
+        )
+        mocks = {name: p.start() for name, p in patches.items()}
+        try:
+            runner = CliRunner()
+            result = runner.invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "horizontal",
+                    "--title",
+                    "本",
+                    "--ocr",
+                    "ndl",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code == 0, result.output
+        mocks["ndl_engine"].assert_called_once_with()
+        mocks["ocr"].assert_not_called()
+        orchestrator_kwargs = mocks["orchestrator"].call_args.kwargs
+        assert orchestrator_kwargs["ocr"] is mocks["ndl_engine"].return_value
 
 
 class TestRunCommandFocusTimeoutWiring:
