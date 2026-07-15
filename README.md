@@ -128,7 +128,7 @@ uv run kindle2pdf compact output/book.pdf --jpeg-quality 70 --max-width 800
 ## 開発
 
 ```bash
-uv run pytest   # テスト（Windows: 378 passed / 2 skipped。skip 2 件は macOS 専用モジュール）
+uv run pytest   # テスト（OS依存テストはターゲットOS上でのみ有効。クロスプラットフォームテストは全OS上で通過）
 ```
 
 - ドキュメント索引: [`docs/README.md`](docs/README.md)（PRD / 設計 / ADR / データ契約 / 運用）
