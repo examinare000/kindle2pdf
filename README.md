@@ -1,9 +1,9 @@
 # kindle2pdf
 
-Kindle for Mac で開いた書籍を自動でページ送りしながら画面キャプチャし、OCR（既定: Apple Vision、
-オプション: NDLOCR-Lite）して**検索可能 PDF（原本画像 + 不可視テキスト層）**として保存する、macOS 専用の
-私的アーカイブ CLI。生成した PDF は全文検索・引用・AI サービス（NotebookLM 等）への
-読み込みに使える。
+Kindle for Mac / Kindle for PC で開いた書籍を自動でページ送りしながら画面キャプチャし、
+OCR（macOS: Apple Vision・Windows: winocr/yomitoku・オプション: NDLOCR-Lite外部CLI・両OS対応）して
+**検索可能 PDF（原本画像 + 不可視テキスト層）**として保存する、macOS/Windows 対応の私的アーカイブ CLI。
+生成した PDF は全文検索・引用・AI サービス（NotebookLM 等）への読み込みに使える。
 
 > **利用上の前提**: 対象は自分が正規購入・所有する書籍の私的複製のみ。生成物の配布・
 > 共有は行わない。本アプリは画面表示のキャプチャのみを行い、DRM 解除は行わない。
@@ -17,7 +17,8 @@ Kindle for Mac で開いた書籍を自動でページ送りしながら画面�
 - **安定待ちキャプチャ** — ページめくりアニメーションの完了を差分検出で待ってから取り込む
 - **終端自動検出** — 同一ページが連続 `--stop-after` 回（既定 2）続いたら巻末とみなし停止。
   `--max-pages`（既定 999）の安全弁付き
-- **日本語 OCR（縦書き対応）** — `--ocr` で OCR エンジン選択（既定: `apple`・Apple Vision / オプション: `ndl`・NDLOCR-Lite）。
+- **日本語 OCR（縦書き対応）** — `--ocr` で OCR エンジン選択（既定は OS 自動選択: macOS→`apple`・Apple Vision /
+  Windows→`windows`・winocr/yomitoku、オプション: `ndl`・NDLOCR-Lite 外部CLI・両OS対応）。
   mode に応じて自動最適化（`--mode vertical` で縦書き対応・macOS Sonoma以降必須）。
   読み順ソート（水平は上→下・左→右、縦は右列→左列→列内上→下）で全文品質確保
 - **検索可能 PDF** — 原本画像を表示層に、OCR テキストを「px→pt 倍率」で不可視層に重ねてページ追記。
@@ -30,13 +31,17 @@ Kindle for Mac で開いた書籍を自動でページ送りしながら画面�
 
 ## 動作要件
 
-| 項目 | 内容 |
-|------|------|
-| OS | macOS 11 以上。縦書き対応（`--mode vertical`）には **macOS Sonoma（14）以降**が必須（LiveText 要件） |
-| Python | 3.12 以上 |
-| パッケージ管理 | [uv](https://docs.astral.sh/uv/) |
-| 外部ツール | `cliclick`（クリック送り `--turn click` を使う場合のみ。`brew install cliclick`）。NDLOCR-Lite を使う場合: `uv tool install git+https://github.com/ndl-lab/ndlocr-lite` |
-| 権限（TCC） | 実行元ターミナルに **画面収録**（Quartz ネイティブキャプチャ用）と **アクセシビリティ**（キー送出/クリック）を許可 |
+| 項目 | macOS | Windows |
+|------|-------|---------|
+| OS | macOS 11 以上。縦書き対応（`--mode vertical`）には **macOS Sonoma（14）以降**が必須（LiveText 要件） | Windows 11 |
+| 対象アプリ | Kindle for Mac | Kindle for PC 2.x / Microsoft Store 版 Amazon Kindle アプリ（両方とも `Kindle.exe` の通常 Win32 ウィンドウで同一検出、実機検証済み） |
+| Python | 3.12 以上 | 3.12 以上 |
+| パッケージ管理 | [uv](https://docs.astral.sh/uv/) | [uv](https://docs.astral.sh/uv/) |
+| OCR エンジン | Apple Vision（横書き）/ LiveText（縦書き）。オプション: NDLOCR-Lite（`--ocr ndl`、別途導入必須） | winocr（横書き）/ yomitoku（縦書き。既定 `--ocr-quality speed` で CPU 実測約 5 秒/ページ、`--ocr-quality accuracy` で旧モデルに切替可能・約 40 秒/ページ）。オプション: NDLOCR-Lite（`--ocr ndl`、別途導入必須） |
+| 外部ツール | `cliclick`（クリック送り `--turn click` を使う場合のみ。`brew install cliclick`）。NDLOCR-Lite を使う場合: `uv tool install git+https://github.com/ndl-lab/ndlocr-lite` | NDLOCR-Lite を使う場合: `uv tool install git+https://github.com/ndl-lab/ndlocr-lite` |
+| 権限 | 実行元ターミナルに **画面収録**（Quartz ネイティブキャプチャ用）と **アクセシビリティ**（キー送出/クリック）を許可（TCC） | 不要（Windows には TCC 相当のプリフライト確認機構がない） |
+| 追加要件 | — | 日本語 OCR 言語パック（`Add-WindowsCapability`。詳細は運用文書）。縦書きは `--extra vertical-win`（torch 込みで数 GB）。`--title` の明示指定を推奨（詳細は運用文書） |
+| calibrate | 必須（座標を手軽に計測する手段がある: `Cmd+Shift+4` ドラッグ表示） | **不要**（ウィンドウから自動導出、上部メニューバー＋下部ページ番号バーを除外、DPI追従）。カスタム領域で上書きしたい場合は従来どおり `calibrate` も利用可能 |
 
 ## 使い方
 
@@ -67,7 +72,7 @@ uv run kindle2pdf run --mode vertical --title "書名" --ocr ndl
 | オプション | 既定 | 意味 |
 |-----------|------|------|
 | `--mode vertical\|horizontal` | （必須） | 書籍の綴じ方向（vertical=右綴じ縦書き・次で左矢印 / horizontal=左綴じ横書き・次で右矢印）。macOS Sonoma 以降が vertical に必須 |
-| `--ocr apple\|ndl` | `apple` | OCR エンジン選択（`apple`=Apple Vision・軽量・既定 / `ndl`=NDLOCR-Lite・高精度志向・別途導入必須）。NDLOCR-Lite は 1 ページあたり数秒のオーバーヘッド |
+| `--ocr apple\|windows\|ndl` | OS自動選択 | OCR エンジン選択（`apple`=Apple Vision・macOS専用 / `windows`=winocr/yomitoku・Windows専用 / `ndl`=NDLOCR-Lite・macOS/Windows両対応・別途導入必須）。NDLOCR-Lite は 1 ページあたり数秒のオーバーヘッド |
 | `--turn key\|click` | `key` | ページ送り手段（click は `cliclick` が必要） |
 | `--turn-direction next\|prev` | `next` | 送り論理方向（next=読み進める / prev=読み戻す。物理矢印キーは mode が自動決定） |
 | `--click-point "x,y"` | — | クリック送りの座標（`--turn click` 時は必須） |
@@ -113,7 +118,7 @@ uv run kindle2pdf compact output/book.pdf --jpeg-quality 70 --max-width 800
 
 ## 仕組み
 
-キャプチャ（Quartz ネイティブ、～21ms/回）→ 安定待ち → 差分判定（重複破棄/終端検出）→ 
+キャプチャ（macOS: Quartz ネイティブ、～21ms/回 / Windows: mss）→ 安定待ち → 差分判定（重複破棄/終端検出）→ 
 ページ送り（先行発行、以下と並列実行）/ OCR → 画像最適化 → PDF 追記（増分保存）→ 
 チェックポイント記録、を 1 ページずつ回す ストリーミング型パイプライン。
 ページめくりアニメーション中に OCR/encode が並列実行される（先行ページ送り）。
@@ -123,12 +128,13 @@ uv run kindle2pdf compact output/book.pdf --jpeg-quality 70 --max-width 800
 ## 開発
 
 ```bash
-uv run pytest   # テスト（255 件）
+uv run pytest   # テスト（Windows: 378 passed / 2 skipped。skip 2 件は macOS 専用モジュール）
 ```
 
 - ドキュメント索引: [`docs/README.md`](docs/README.md)（PRD / 設計 / ADR / データ契約 / 運用）
-- 実装は `src/kindle2pdf/`。OS 境界（Quartz / osascript / cliclick / ocrmac）を
-  分離し、ロジックは依存注入で単体テスト可能にしている
+- 実装は `src/kindle2pdf/`。OS 境界（macOS: Quartz / osascript / cliclick / ocrmac、
+  Windows: mss / ctypes(user32・dwmapi) / winocr / yomitoku）を分離し、ロジックは
+  依存注入で単体テスト可能にしている
 
 ### エージェント指示書（開発環境メモ）
 

@@ -9,14 +9,16 @@ not exercised here (no real AppleScript or click is issued). Instead:
 """
 
 import subprocess
+import sys
 
 import pytest
+
+if sys.platform != "darwin":
+    pytest.skip("macOS 専用モジュール（Quartz/AppKit）のテスト", allow_module_level=True)
 
 from kindle2pdf.models import PageMode, ScreenRegion, TurnDirection, TurnMethod
 from kindle2pdf.window_controller import (
     WindowController,
-    clean_window_title,
-    derive_park_point,
     key_code_for,
     parse_window_frame,
 )
@@ -48,42 +50,9 @@ class TestKeyCodeFor:
         assert key_code_for(TurnDirection.PREV, PageMode.VERTICAL) == 124
 
 
-class TestCleanWindowTitle:
-    """Tests for clean_window_title pure function."""
-
-    def test_strips_kindle_suffix(self):
-        """A trailing ' - Kindle' suffix (with surrounding whitespace) is removed."""
-        assert clean_window_title("吾輩は猫である - Kindle") == "吾輩は猫である"
-
-    def test_strips_extra_whitespace(self):
-        """Leading/trailing whitespace around the title is stripped."""
-        assert clean_window_title("  吾輩は猫である - Kindle  ") == "吾輩は猫である"
-
-    def test_title_without_suffix_is_unchanged(self):
-        """A title with no app-name suffix is returned as-is (stripped)."""
-        assert clean_window_title("吾輩は猫である") == "吾輩は猫である"
-
-    def test_empty_string_returns_empty(self):
-        """An empty string input returns an empty string."""
-        assert clean_window_title("") == ""
-
-    def test_none_returns_empty(self):
-        """A None-equivalent input returns an empty string rather than raising."""
-        assert clean_window_title(None) == ""
-
-    def test_preserves_internal_separator_when_no_kindle_suffix(self):
-        """A title with internal ' - ' but no Kindle suffix preserves all separators."""
-        assert (
-            clean_window_title("データ指向アプリケーション - 設計")
-            == "データ指向アプリケーション - 設計"
-        )
-
-    def test_removes_only_trailing_kindle_suffix(self):
-        """Only the trailing ' - Kindle' is removed; internal ' - ' separators are preserved."""
-        assert (
-            clean_window_title("吾輩は猫である - 上巻 - Kindle")
-            == "吾輩は猫である - 上巻"
-        )
+# NOTE: clean_window_title tests moved to tests/test_window_utils.py when
+# clean_window_title was extracted into window_utils.py (still re-exported
+# from here via kindle2pdf.window_controller for compatibility).
 
 
 class TestParseWindowFrame:
@@ -115,35 +84,9 @@ class TestParseWindowFrame:
         assert parse_window_frame("not, a number", "also, garbage") is None
 
 
-class TestDeriveParkPoint:
-    """Tests for derive_park_point pure function.
-
-    The cursor is parked at the window's (or, absent a window frame, the
-    calibration region's) top-right outside corner, verified on the real
-    Kindle app to keep the pointer clear of the reading area without losing
-    key delivery focus.
-    """
-
-    def test_derives_from_window_frame_when_present(self):
-        """With a window frame, parks outside its top-right corner."""
-        region = ScreenRegion(x=100, y=100, width=800, height=600)
-        window_frame = (140, 100, 1205, 750)
-
-        assert derive_park_point(region, window_frame) == (140 + 1205 + 60, 100 - 60)
-
-    def test_derives_from_region_when_window_frame_is_none(self):
-        """Without a window frame, falls back to the calibration region."""
-        region = ScreenRegion(x=100, y=100, width=800, height=600)
-
-        assert derive_park_point(region, None) == (100 + 800 + 60, 100 - 60)
-
-    def test_allows_negative_park_point_without_clamping(self):
-        """A window/region flush with the screen top yields a negative y;
-        derive_park_point does not clamp it (the OS clamps on mouse-move)."""
-        region = ScreenRegion(x=0, y=0, width=800, height=600)
-        window_frame = (0, 0, 800, 600)
-
-        assert derive_park_point(region, window_frame) == (0 + 800 + 60, 0 - 60)
+# NOTE: derive_park_point tests moved to tests/test_window_utils.py when
+# derive_park_point was extracted into window_utils.py (still re-exported
+# from here via kindle2pdf.window_controller for compatibility).
 
 
 class TestWindowControllerActivate:

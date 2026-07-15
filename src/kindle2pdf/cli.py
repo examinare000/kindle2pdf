@@ -8,7 +8,6 @@ capture region) and `run` (drive the capture -> OCR -> PDF pipeline).
 
 import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -26,14 +25,22 @@ from kindle2pdf.models import (
     TurnDirection,
     TurnMethod,
 )
-from kindle2pdf.ocr.apple_vision import AppleVisionEngine
-from kindle2pdf.ocr.base import OcrEngine
-from kindle2pdf.ocr.ndl import DEFAULT_NDLOCR_COMMAND, NdlOcrEngine
 from kindle2pdf.orchestrator import Orchestrator
 from kindle2pdf.page_detector import PageDetector
 from kindle2pdf.pdf_writer import PdfWriter, compact_pdf
-from kindle2pdf.screen_capturer import ScreenCapturer
-from kindle2pdf.window_controller import WindowController
+
+# Platform-specific collaborators (screen capture, window control, OCR
+# engine) are never imported/instantiated directly here; platform_factory
+# dispatches to the concrete darwin/win32 implementation at call time, so
+# this module itself stays importable (and testable) on any OS.
+from kindle2pdf.platform_factory import (
+    auto_scan_region,
+    bootstrap_platform,
+    create_capturer,
+    create_ocr_engine,
+    create_window_controller,
+    default_ocr_engine_name,
+)
 
 # Default calibration config location. A plain module-level Path
 # construction has no filesystem side effects, so this is safe at import
@@ -124,39 +131,24 @@ def sanitize_filename(name: str) -> str:
     return sanitized if sanitized else "book"
 
 
-def _create_ocr_engine(ocr: str) -> OcrEngine:
-    """Instantiate the OCR engine selected via --ocr.
+def _default_ocr_choice() -> str:
+    """Resolve --ocr's default lazily, via a fresh module-global lookup.
 
-    NDLOCR-Lite is an external CLI (unlike AppleVisionEngine, which calls
-    into ocrmac in-process), so its availability is checked eagerly here --
-    before capture starts -- rather than discovered minutes into a run when
-    the first recognize() call fails. --ocr's click.Choice already rejects
-    any value other than "apple"/"ndl", so no further validation is needed
-    here.
-
-    Args:
-        ocr: "apple" or "ndl".
-
-    Returns:
-        The constructed OcrEngine.
-
-    Raises:
-        click.ClickException: If ocr == "ndl" and the ndlocr-lite executable
-            is not found on PATH.
+    A bare `default=default_ocr_engine_name` would bind the click.Option to
+    the imported function object itself, permanently bypassing any later
+    `monkeypatch.setattr("kindle2pdf.cli.default_ocr_engine_name", ...)`:
+    rebinding a module attribute name does not affect an object reference
+    Click already captured. Wrapping the call in a plain function forces
+    Python to re-resolve the name from this module's globals every time
+    Click calls this default, which is what lets tests patch it.
     """
-    if ocr == "ndl":
-        if shutil.which(DEFAULT_NDLOCR_COMMAND) is None:
-            raise click.ClickException(
-                "NDLOCR-Lite が見つかりません。"
-                "`uv tool install git+https://github.com/ndl-lab/ndlocr-lite` で導入してください。"
-            )
-        return NdlOcrEngine()
-    return AppleVisionEngine()
+    return default_ocr_engine_name()
 
 
 @click.group()
 def cli() -> None:
-    """kindle2pdf: capture Kindle for Mac pages into a searchable PDF."""
+    """kindle2pdf: capture Kindle for Mac / Kindle for PC pages into a searchable PDF."""
+    bootstrap_platform()
 
 
 @cli.command()
@@ -181,7 +173,11 @@ def cli() -> None:
     help="キャリブレーション設定ファイルの保存先。",
 )
 def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
-    """Kindleウィンドウのキャプチャ領域をキャリブレーションする。"""
+    """Kindleウィンドウのキャプチャ領域をキャリブレーションする。
+
+    Windowsでは run 実行時にウィンドウから領域を自動導出するため省略可能。
+    calibrate は自動導出結果を上書きしたい場合（カスタム領域指定など）に使う。
+    """
     store = ConfigStore(config)
     calibrator = Calibrator(store)
     try:
@@ -196,7 +192,7 @@ def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
     "--mode",
     type=click.Choice([m.value for m in PageMode]),
     required=True,
-    help="書籍の綴じ方向（vertical=右綴じ縦書き・次ページ=左矢印 / horizontal=左綴じ横書き・次ページ=右矢印）。OCR エンジン（vertical=LiveText（macOS Sonoma以降）/ horizontal=Vision）と物理キー送り方向も自動決定する。",
+    help="書籍の綴じ方向（vertical=右綴じ縦書き・次ページ=左矢印 / horizontal=左綴じ横書き・次ページ=右矢印）。OCR エンジン（vertical=縦書き専用エンジン: macOS=LiveText（Sonoma以降）・Windows=yomitoku / horizontal=横書き標準エンジン: macOS=Vision・Windows=winocr）と物理キー送り方向も自動決定する。",
 )
 @click.option(
     "--turn",
@@ -252,10 +248,24 @@ def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
 )
 @click.option(
     "--ocr",
-    type=click.Choice(["apple", "ndl"]),
-    default="apple",
+    type=click.Choice(["apple", "windows", "ndl"]),
+    default=_default_ocr_choice,
+    help=(
+        "使用するOCRエンジン（apple=macOS Vision/LiveText、windows=winocr/yomitoku、"
+        "ndl=NDLOCR-Lite外部CLI・macOS/Windows両対応）。"
+        "既定値はOSにより自動選択（macOS→apple / Windows→windows）。"
+    ),
+)
+@click.option(
+    "--ocr-quality",
+    type=click.Choice(["speed", "accuracy"]),
+    default="speed",
     show_default=True,
-    help="使用するOCRエンジン（apple: Apple Vision / ocrmac、ndl: NDLOCR-Lite 外部CLI）。",
+    help=(
+        "縦書きOCR(yomitoku)の速度/精度バランス。"
+        "speed=約5秒/ページ(parseq-small)、accuracy=約40秒/ページ(旧既定モデル)。"
+        "Windowsの縦書きでのみ有効、macOSでは無視される。"
+    ),
 )
 @click.option(
     "--optimize/--no-optimize",
@@ -299,7 +309,10 @@ def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
     type=click.Path(dir_okay=False, path_type=Path),
     default=str(_DEFAULT_CONFIG_PATH),
     show_default=True,
-    help="キャリブレーション設定ファイルの読み込み元。",
+    help=(
+        "キャリブレーション設定ファイルの読み込み元。"
+        "Windowsでは未設定でもウィンドウから領域を自動導出するため省略可能。"
+    ),
 )
 def run(
     mode: str,
@@ -313,6 +326,7 @@ def run(
     stop_after: int,
     diff_threshold: float,
     ocr: str,
+    ocr_quality: str,
     optimize: bool,
     max_width: int | None,
     grayscale: bool,
@@ -323,12 +337,11 @@ def run(
 ) -> None:
     """キャリブレーション済みのKindleウィンドウをキャプチャしてPDFを生成する。"""
     store = ConfigStore(config)
+    # Not raised on immediately: a missing calibration is only fatal on
+    # platforms without auto scan-region derivation (see auto_scan_region
+    # below), so the raise/fallback decision waits until after the window is
+    # created and activated.
     calibration = store.load_calibration()
-    if calibration is None:
-        raise click.ClickException(
-            "キャリブレーション未設定です。先に calibrate を実行してください。"
-        )
-    region, _display = calibration
 
     turn_method_enum = TurnMethod(turn_method)
     turn_direction_enum = TurnDirection(turn_direction)
@@ -338,7 +351,36 @@ def run(
             "--turn click を指定する場合は --click-point が必須です。"
         )
 
-    window = WindowController()
+    try:
+        window = create_window_controller()
+    except RuntimeError as e:
+        raise click.ClickException(str(e)) from e
+
+    # Build the OCR engine before touching the window (activate()), so an
+    # unsupported --ocr/platform combination (e.g. --ocr apple on Windows)
+    # fails fast with a clean error instead of after already stealing focus.
+    try:
+        ocr_engine = create_ocr_engine(ocr, PageMode(mode), quality=ocr_quality)
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
+
+    try:
+        window.activate()
+    except (RuntimeError, subprocess.CalledProcessError) as e:
+        raise click.ClickException(
+            f"Kindleウィンドウのアクティブ化に失敗しました: {e}"
+        ) from e
+
+    # Region resolution comes after activate(): auto_scan_region reads the
+    # window's *current* frame/DPI, so the window must already be restored/
+    # visible (not minimized) for the derived geometry to be meaningful.
+    if calibration is not None:
+        region, _display = calibration
+    else:
+        try:
+            region = auto_scan_region(window)
+        except RuntimeError as e:
+            raise click.ClickException(str(e)) from e
 
     resolved_title = title
     if resolved_title is None:
@@ -375,16 +417,16 @@ def run(
     output_dir_path = Path(output_dir)
     output_pdf = output_dir_path / f"{sanitized_title}.pdf"
 
-    window.activate()
-
     pdf_writer = PdfWriter(output_pdf, resume=output_pdf.exists())
     # Checkpoint is scoped by title (like the output PDF) so that processing a
     # second book into the same --output-dir does not inherit the first book's
     # resume state.
     checkpoint = Checkpoint(output_dir_path / f".{sanitized_title}.checkpoint.json")
-    capturer = ScreenCapturer()
+    try:
+        capturer = create_capturer()
+    except RuntimeError as e:
+        raise click.ClickException(str(e)) from e
     detector = PageDetector(threshold=diff_threshold)
-    ocr_engine = _create_ocr_engine(ocr)
     optimizer = ImageOptimizer()
 
     orchestrator = Orchestrator(

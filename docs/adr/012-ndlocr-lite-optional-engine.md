@@ -1,8 +1,10 @@
-# ADR-010: NDLOCR-Lite をオプション OCR エンジンとして追加
+# ADR-012: NDLOCR-Lite をオプション OCR エンジンとして追加
 
 - ステータス: 採用済み
 - 日付: 2026-07-15
 - 影響: `--ocr apple|ndl` で OCR エンジンを選択可能（既定: apple）、NDLOCR-Lite インストール手順追加
+  （その後 ADR-010「Windows対応」により `--ocr` に `windows` が追加され、`ndl` は macOS/Windows 両対応の
+  プラットフォーム中立エンジンとして `platform_factory.create_ocr_engine()` に統合された。詳細は本文末尾を参照）
 
 ## 背景
 
@@ -178,3 +180,12 @@ NDLOCR-Lite は横書きでも行単位で bounding box を返す（Apple Vision
 - `scripts/compare_ocr.py` — 両エンジン比較スクリプト
 - NDLOCR-Lite リポジトリ: https://github.com/ndl-lab/ndlocr-lite
 - ADR-001 — OCR エンジン初期選定
+- ADR-010 — Windows (Kindle for PC) 対応のプラットフォーム分離アーキテクチャ
+
+## 追記（Windows対応統合、2026-07-15）
+
+ADR-010 の Windows 対応により OCR エンジン生成は `platform_factory.create_ocr_engine(name, mode, quality)`
+に一本化された。`ndl` は元々 macOS 専用ではなく外部 CLI 呼び出しであるため、`apple`/`windows` と異なり
+`sys.platform` 分岐を持たず、macOS/Windows いずれでも `--ocr ndl` として選択可能。実装は
+`platform_factory.py` 内の `ndlocr-lite` 実行ファイル存在チェック（`shutil.which`）に統合され、
+`cli.py` 側の `--ocr` 選択肢は `apple|windows|ndl` の3種、既定値は OS 自動選択（`_default_ocr_choice()`）となった。
