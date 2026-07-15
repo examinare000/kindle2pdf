@@ -1,7 +1,7 @@
 # kindle2pdf
 
-Kindle for Mac で開いた書籍を自動でページ送りしながら画面キャプチャし、Apple Vision で
-OCR して**検索可能 PDF（原本画像 + 不可視テキスト層）**として保存する、macOS 専用の
+Kindle for Mac で開いた書籍を自動でページ送りしながら画面キャプチャし、OCR（既定: Apple Vision、
+オプション: NDLOCR-Lite）して**検索可能 PDF（原本画像 + 不可視テキスト層）**として保存する、macOS 専用の
 私的アーカイブ CLI。生成した PDF は全文検索・引用・AI サービス（NotebookLM 等）への
 読み込みに使える。
 
@@ -17,7 +17,8 @@ OCR して**検索可能 PDF（原本画像 + 不可視テキスト層）**と�
 - **安定待ちキャプチャ** — ページめくりアニメーションの完了を差分検出で待ってから取り込む
 - **終端自動検出** — 同一ページが連続 `--stop-after` 回（既定 2）続いたら巻末とみなし停止。
   `--max-pages`（既定 999）の安全弁付き
-- **日本語 OCR（縦書き対応）** — mode に応じて OCR バックエンド選択（vertical=ocrmac LiveText・macOS Sonoma以降 / horizontal=Vision）。
+- **日本語 OCR（縦書き対応）** — `--ocr` で OCR エンジン選択（既定: `apple`・Apple Vision / オプション: `ndl`・NDLOCR-Lite）。
+  mode に応じて自動最適化（`--mode vertical` で縦書き対応・macOS Sonoma以降必須）。
   読み順ソート（水平は上→下・左→右、縦は右列→左列→列内上→下）で全文品質確保
 - **検索可能 PDF** — 原本画像を表示層に、OCR テキストを「px→pt 倍率」で不可視層に重ねてページ追記。
   縦列は rotate=270・正確な文字ピッチで配置し検索可能化。Title/Author メタデータ埋め込み
@@ -34,7 +35,7 @@ OCR して**検索可能 PDF（原本画像 + 不可視テキスト層）**と�
 | OS | macOS 11 以上。縦書き対応（`--mode vertical`）には **macOS Sonoma（14）以降**が必須（LiveText 要件） |
 | Python | 3.12 以上 |
 | パッケージ管理 | [uv](https://docs.astral.sh/uv/) |
-| 外部ツール | `cliclick`（クリック送り `--turn click` を使う場合のみ。`brew install cliclick`） |
+| 外部ツール | `cliclick`（クリック送り `--turn click` を使う場合のみ。`brew install cliclick`）。NDLOCR-Lite を使う場合: `uv tool install git+https://github.com/ndl-lab/ndlocr-lite` |
 | 権限（TCC） | 実行元ターミナルに **画面収録**（Quartz ネイティブキャプチャ用）と **アクセシビリティ**（キー送出/クリック）を許可 |
 
 ## 使い方
@@ -48,7 +49,13 @@ uv sync
 uv run kindle2pdf calibrate --rect "x,y,width,height"
 
 # 2. 自動キャプチャ → OCR → PDF 生成（縦書き書籍の例、macOS Sonoma以降で実行）
+#    Apple Vision（既定）を使用
 uv run kindle2pdf run --mode vertical --title "書名"
+
+# 3. NDLOCR-Lite を使用する場合（別途導入が必要）
+#    uv tool install git+https://github.com/ndl-lab/ndlocr-lite
+#    を実行してから：
+uv run kindle2pdf run --mode vertical --title "書名" --ocr ndl
 ```
 
 出力は `./output/<書名>.pdf`。実行中は Kindle を前面のまま放置し、ウィンドウを
@@ -59,7 +66,8 @@ uv run kindle2pdf run --mode vertical --title "書名"
 
 | オプション | 既定 | 意味 |
 |-----------|------|------|
-| `--mode vertical\|horizontal` | （必須） | 書籍の綴じ方向（vertical=右綴じ縦書き・OCR は LiveText・次で左矢印 / horizontal=左綴じ横書き・OCR は Vision・次で右矢印）。macOS Sonoma 以降が vertical に必須 |
+| `--mode vertical\|horizontal` | （必須） | 書籍の綴じ方向（vertical=右綴じ縦書き・次で左矢印 / horizontal=左綴じ横書き・次で右矢印）。macOS Sonoma 以降が vertical に必須 |
+| `--ocr apple\|ndl` | `apple` | OCR エンジン選択（`apple`=Apple Vision・軽量・既定 / `ndl`=NDLOCR-Lite・高精度志向・別途導入必須）。NDLOCR-Lite は 1 ページあたり数秒のオーバーヘッド |
 | `--turn key\|click` | `key` | ページ送り手段（click は `cliclick` が必要） |
 | `--turn-direction next\|prev` | `next` | 送り論理方向（next=読み進める / prev=読み戻す。物理矢印キーは mode が自動決定） |
 | `--click-point "x,y"` | — | クリック送りの座標（`--turn click` 時は必須） |
@@ -73,6 +81,19 @@ uv run kindle2pdf run --mode vertical --title "書名"
 | `--drop-last-page` / `--keep-last-page` | 破棄 | 書籍末尾の奥付ページをスキャン後に破棄（自然終了到達時のみ・残り2ページ以上時）。奥付が無い書籍/部分スキャンは `--keep-last-page` |
 
 奥付破棄は end-of-book 自然終了時のみ発火し、`--max-pages` による打ち切りでは無効（本文の途中で終わった run の最終ページは奥付ではないため）。
+
+### OCR エンジンの比較（NDLOCR-Lite 評価用）
+
+`scripts/compare_ocr.py` を使い、同じページ画像セットで複数 OCR エンジンの認識結果・処理時間を並記比較できます。
+NDLOCR-Lite の導入後、試用・評価する場合に有用です。
+
+```bash
+# ページ画像が保存されたディレクトリで両エンジンを実行
+uv run python scripts/compare_ocr.py /path/to/images --mode vertical
+```
+
+出力: 各ページについて、Apple Vision と NDLOCR-Lite（導入済みの場合）の認識テキスト・処理時間を並記。
+一方のエンジンが未導入の場合は、利用可能なエンジンのみで比較を続行します。
 
 ### `compact` で既存 PDF を圧縮
 
