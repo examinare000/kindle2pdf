@@ -8,7 +8,13 @@ Structure mirrors screen_capturer.py:
   real screen recording happens in tests.
 """
 
+import sys
+
 import pytest
+
+if sys.platform != "darwin":
+    pytest.skip("macOS 専用モジュール（Quartz/AppKit）のテスト", allow_module_level=True)
+
 from PIL import Image
 
 from kindle2pdf.models import ScreenRegion

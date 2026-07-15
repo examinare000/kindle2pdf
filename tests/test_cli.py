@@ -2,9 +2,8 @@
 
 Pure helpers (parse_region, parse_click_point, sanitize_filename) are tested
 directly. Command wiring is tested via click.testing.CliRunner, with all
-OS-touching collaborators (WindowController, PdfWriter, ScreenCapturer,
-AppleVisionEngine, Orchestrator, ...) patched out so no real capture/OCR/PDF
-generation ever runs.
+OS-touching collaborators (the platform_factory dispatch functions, PdfWriter,
+Orchestrator, ...) patched out so no real capture/OCR/PDF generation ever runs.
 """
 
 import io
@@ -190,9 +189,34 @@ class TestCalibrateCommand:
 
 
 class TestRunCommandCalibrationGate:
-    def test_run_without_calibration_fails(self, tmp_path):
+    """No saved calibration is only ever tolerated on win32 (auto scan-region
+    derivation); every other platform must still hard-require `calibrate`,
+    exactly as before this feature existed anywhere.
+
+    sys.platform is monkeypatched (via platform_factory.sys, matching every
+    other platform-dispatch test in this suite) rather than relying on
+    whatever OS actually runs the test, so this assertion holds
+    deterministically regardless of the host running the suite.
+    """
+
+    def test_run_without_calibration_on_non_windows_requires_calibrate(
+        self, tmp_path, monkeypatch
+    ):
+        from kindle2pdf import platform_factory
+
         config_path = tmp_path / "calibration.json"
         runner = CliRunner()
+
+        monkeypatch.setattr(platform_factory.sys, "platform", "darwin")
+        fake_window = type(
+            "FakeWindow",
+            (),
+            {"get_window_title": lambda self: "本", "activate": lambda self: None},
+        )()
+        monkeypatch.setattr("kindle2pdf.cli.create_window_controller", lambda: fake_window)
+        monkeypatch.setattr(
+            "kindle2pdf.cli.create_ocr_engine", lambda name, mode, quality="speed": object()
+        )
 
         result = runner.invoke(
             cli, ["run", "--mode", "vertical", "--config", str(config_path)]
@@ -200,6 +224,88 @@ class TestRunCommandCalibrationGate:
 
         assert result.exit_code != 0
         assert "キャリブレーション" in result.output
+
+
+class TestRunCommandAutoScanRegion:
+    """Windows では calibrate が無くても `platform_factory.auto_scan_region`
+    経由でウィンドウから自動導出した領域が使われる。"""
+
+    def test_no_calibration_uses_auto_scan_region_result(self, tmp_path, monkeypatch):
+        config_path = tmp_path / "calibration.json"
+        output_dir = tmp_path / "output"
+        derived_region = ScreenRegion(x=1, y=2, width=300, height=400)
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        mocks["window"].return_value.get_window_title.return_value = "本"
+        try:
+            monkeypatch.setattr(
+                "kindle2pdf.cli.auto_scan_region", lambda window: derived_region
+            )
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code == 0, result.output
+        orchestrator_kwargs = mocks["orchestrator"].call_args.kwargs
+        assert orchestrator_kwargs["region"] == derived_region
+
+    def test_no_calibration_and_auto_scan_region_failure_becomes_clean_error(
+        self, tmp_path, monkeypatch
+    ):
+        """On a platform without auto-derivation (e.g. darwin), or a win32
+        host that cannot find the Kindle window, auto_scan_region raises
+        RuntimeError -- this must surface as a clean click.ClickException,
+        not a raw traceback, matching every other RuntimeError-to-
+        ClickException conversion in this command."""
+        config_path = tmp_path / "calibration.json"
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        try:
+
+            def _raise_calibrate_required(window):
+                raise RuntimeError(
+                    "キャリブレーション未設定です。先に calibrate を実行してください。"
+                )
+
+            monkeypatch.setattr(
+                "kindle2pdf.cli.auto_scan_region", _raise_calibrate_required
+            )
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code != 0
+        assert "Traceback" not in result.output
+        assert "RuntimeError" not in result.output
+        assert "キャリブレーション" in result.output
+        mocks["orchestrator"].assert_not_called()
 
 
 class TestRunCommandValidation:
@@ -367,21 +473,287 @@ class TestRunCommandValidation:
 
         assert result.exit_code != 0
 
+    def test_ocr_invalid_choice_rejected(self, tmp_path):
+        """--ocr is restricted to the click.Choice(["apple", "windows"]) set."""
+        config_path = tmp_path / "calibration.json"
+        runner = CliRunner()
+
+        result = runner.invoke(
+            cli,
+            [
+                "run",
+                "--mode",
+                "vertical",
+                "--ocr",
+                "bogus",
+                "--config",
+                str(config_path),
+            ],
+        )
+
+        assert result.exit_code != 0
+
+
+# ---- --ocr platform dispatch / default -------------------------------------
+
+
+class TestRunCommandOcrPlatformDispatch:
+    """--ocr's platform-dependent default and the create_ocr_engine ValueError
+    guidance surfacing as a clean CLI error (no raw traceback)."""
+
+    def test_default_ocr_uses_default_ocr_engine_name(self, tmp_path):
+        """With --ocr omitted, the default comes from default_ocr_engine_name(),
+        looked up fresh (not captured at import time) so tests can patch it."""
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        try:
+            with patch("kindle2pdf.cli.default_ocr_engine_name", return_value="windows"):
+                runner = CliRunner()
+                result = runner.invoke(
+                    cli,
+                    [
+                        "run",
+                        "--mode",
+                        "vertical",
+                        "--output-dir",
+                        str(output_dir),
+                        "--config",
+                        str(config_path),
+                    ],
+                )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code == 0, result.output
+        run_config = mocks["orchestrator"].return_value.run.call_args[0][0]
+        assert run_config.ocr == "windows"
+
+    def test_apple_ocr_on_win32_raises_clean_error(self, tmp_path, monkeypatch):
+        """create_ocr_engine's platform-guidance ValueError ("apple" requested
+        on win32) must surface as a clean click.ClickException, not a raw
+        traceback, and must be raised before window.activate() (fail fast)."""
+        from kindle2pdf import platform_factory
+
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        monkeypatch.setattr(platform_factory.sys, "platform", "win32")
+        fake_window = type(
+            "FakeWindow", (), {"get_window_title": lambda self: "本", "activate": lambda self: None}
+        )()
+        monkeypatch.setattr("kindle2pdf.cli.create_window_controller", lambda: fake_window)
+
+        runner = CliRunner()
+        result = runner.invoke(
+            cli,
+            [
+                "run",
+                "--mode",
+                "vertical",
+                "--ocr",
+                "apple",
+                "--output-dir",
+                str(output_dir),
+                "--config",
+                str(config_path),
+            ],
+        )
+
+        assert result.exit_code != 0
+        assert "Traceback" not in result.output
+        assert "ValueError" not in result.output
+        assert "windows" in result.output
+
+
+class TestRunCommandOcrQuality:
+    """--ocr-quality controls yomitoku's vertical text_recognizer model on
+    Windows (create_ocr_engine's `quality` kwarg); see
+    windows_ocr._VERTICAL_RECOGNIZER_MODELS for the speed/accuracy benchmark
+    backing the default."""
+
+    def test_ocr_quality_invalid_choice_rejected(self, tmp_path):
+        """--ocr-quality is restricted to click.Choice(["speed", "accuracy"])."""
+        config_path = tmp_path / "calibration.json"
+        runner = CliRunner()
+
+        result = runner.invoke(
+            cli,
+            [
+                "run",
+                "--mode",
+                "vertical",
+                "--ocr-quality",
+                "bogus",
+                "--config",
+                str(config_path),
+            ],
+        )
+
+        assert result.exit_code != 0
+
+    def test_default_ocr_quality_is_speed(self, tmp_path):
+        """With --ocr-quality omitted, create_ocr_engine receives quality="speed"."""
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        try:
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code == 0, result.output
+        assert mocks["ocr"].call_args.kwargs["quality"] == "speed"
+
+    def test_ocr_quality_accuracy_reaches_create_ocr_engine(self, tmp_path):
+        """--ocr-quality accuracy must reach create_ocr_engine's quality kwarg,
+        opting back into yomitoku's old high-accuracy default model."""
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        try:
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--ocr-quality",
+                    "accuracy",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code == 0, result.output
+        assert mocks["ocr"].call_args.kwargs["quality"] == "accuracy"
+
+
+class TestRunCommandFactoryErrorHandling:
+    """create_window_controller()/create_capturer() RuntimeErrors (e.g. an
+    unsupported platform, per platform_factory.py) must surface as a clean
+    click.ClickException, not a raw traceback -- consistent with how
+    create_ocr_engine and window.activate() are already handled."""
+
+    def test_create_window_controller_runtime_error_becomes_clean_error(self, tmp_path):
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        mocks["window"].side_effect = RuntimeError(
+            "サポートされていないプラットフォームです: linux"
+        )
+        try:
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code != 0
+        # A bare (unwrapped) exception propagating through Click's CliRunner
+        # produces EMPTY output (no "Error: ..." line, no traceback text
+        # either) -- so asserting the absence of "Traceback"/"RuntimeError"
+        # would pass trivially whether or not the exception is wrapped.
+        # Asserting the friendly message text actually appears in the
+        # output is the only way to confirm click.ClickException wrapping
+        # (which renders "Error: {message}") really happened.
+        assert "サポートされていないプラットフォームです" in result.output
+        assert "Traceback" not in result.output
+
+    def test_create_capturer_runtime_error_becomes_clean_error(self, tmp_path):
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        patches = _patch_run_collaborators()
+        mocks = {name: p.start() for name, p in patches.items()}
+        mocks["capturer"].side_effect = RuntimeError(
+            "サポートされていないプラットフォームです: linux"
+        )
+        try:
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "vertical",
+                    "--title",
+                    "本",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code != 0
+        assert "サポートされていないプラットフォームです" in result.output
+        assert "Traceback" not in result.output
+
 
 def _patch_run_collaborators():
     """Patch every OS/OCR/PDF-touching collaborator that cli.run() wires up.
 
     Returns the patch objects as a dict of context managers keyed by name so
-    tests can start them together and inspect the mocks afterward.
+    tests can start them together and inspect the mocks afterward. window,
+    capturer, and ocr patch the platform_factory dispatch *functions* (not
+    concrete classes) as imported into cli's namespace, since cli.py builds
+    them via create_window_controller()/create_capturer()/create_ocr_engine()
+    rather than instantiating WindowController/ScreenCapturer/AppleVisionEngine
+    directly.
     """
     return {
         "orchestrator": patch("kindle2pdf.cli.Orchestrator"),
-        "window": patch("kindle2pdf.cli.WindowController"),
+        "window": patch("kindle2pdf.cli.create_window_controller"),
         "pdf": patch("kindle2pdf.cli.PdfWriter"),
         "checkpoint": patch("kindle2pdf.cli.Checkpoint"),
-        "capturer": patch("kindle2pdf.cli.ScreenCapturer"),
+        "capturer": patch("kindle2pdf.cli.create_capturer"),
         "detector": patch("kindle2pdf.cli.PageDetector"),
-        "ocr": patch("kindle2pdf.cli.AppleVisionEngine"),
+        "ocr": patch("kindle2pdf.cli.create_ocr_engine"),
         "optimizer": patch("kindle2pdf.cli.ImageOptimizer"),
     }
 
@@ -633,7 +1005,7 @@ class TestRunCommandWiring:
                     "--diff-threshold",
                     "0.1",
                     "--ocr",
-                    "custom",
+                    "windows",
                     "--output-dir",
                     str(output_dir),
                     "--config",
@@ -651,7 +1023,7 @@ class TestRunCommandWiring:
         assert run_config.max_pages == 50
         assert run_config.stop_after == 3
         assert run_config.diff_threshold == 0.1
-        assert run_config.ocr == "custom"
+        assert run_config.ocr == "windows"
 
         # Verify PageDetector was initialized with the custom threshold
         mocks["detector"].assert_called_once_with(threshold=0.1)

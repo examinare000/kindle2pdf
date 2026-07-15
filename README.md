@@ -1,9 +1,9 @@
 # kindle2pdf
 
-Kindle for Mac で開いた書籍を自動でページ送りしながら画面キャプチャし、Apple Vision で
-OCR して**検索可能 PDF（原本画像 + 不可視テキスト層）**として保存する、macOS 専用の
-私的アーカイブ CLI。生成した PDF は全文検索・引用・AI サービス（NotebookLM 等）への
-読み込みに使える。
+Kindle for Mac / Kindle for PC で開いた書籍を自動でページ送りしながら画面キャプチャし、
+OCR（macOS: Apple Vision・Windows: winocr/yomitoku）して**検索可能 PDF（原本画像 +
+不可視テキスト層）**として保存する、macOS/Windows 対応の私的アーカイブ CLI。生成した
+PDF は全文検索・引用・AI サービス（NotebookLM 等）への読み込みに使える。
 
 > **利用上の前提**: 対象は自分が正規購入・所有する書籍の私的複製のみ。生成物の配布・
 > 共有は行わない。本アプリは画面表示のキャプチャのみを行い、DRM 解除は行わない。
@@ -29,13 +29,17 @@ OCR して**検索可能 PDF（原本画像 + 不可視テキスト層）**と�
 
 ## 動作要件
 
-| 項目 | 内容 |
-|------|------|
-| OS | macOS 11 以上。縦書き対応（`--mode vertical`）には **macOS Sonoma（14）以降**が必須（LiveText 要件） |
-| Python | 3.12 以上 |
-| パッケージ管理 | [uv](https://docs.astral.sh/uv/) |
-| 外部ツール | `cliclick`（クリック送り `--turn click` を使う場合のみ。`brew install cliclick`） |
-| 権限（TCC） | 実行元ターミナルに **画面収録**（Quartz ネイティブキャプチャ用）と **アクセシビリティ**（キー送出/クリック）を許可 |
+| 項目 | macOS | Windows |
+|------|-------|---------|
+| OS | macOS 11 以上。縦書き対応（`--mode vertical`）には **macOS Sonoma（14）以降**が必須（LiveText 要件） | Windows 11 |
+| 対象アプリ | Kindle for Mac | Kindle for PC 2.x / Microsoft Store 版 Amazon Kindle アプリ（両方とも `Kindle.exe` の通常 Win32 ウィンドウで同一検出、実機検証済み） |
+| Python | 3.12 以上 | 3.12 以上 |
+| パッケージ管理 | [uv](https://docs.astral.sh/uv/) | [uv](https://docs.astral.sh/uv/) |
+| OCR エンジン | Apple Vision（横書き）/ LiveText（縦書き） | winocr（横書き）/ yomitoku（縦書き。既定 `--ocr-quality speed` で CPU 実測約 5 秒/ページ、`--ocr-quality accuracy` で旧モデルに切替可能・約 40 秒/ページ） |
+| 外部ツール | `cliclick`（クリック送り `--turn click` を使う場合のみ。`brew install cliclick`） | 不要 |
+| 権限 | 実行元ターミナルに **画面収録**（Quartz ネイティブキャプチャ用）と **アクセシビリティ**（キー送出/クリック）を許可（TCC） | 不要（Windows には TCC 相当のプリフライト確認機構がない） |
+| 追加要件 | — | 日本語 OCR 言語パック（`Add-WindowsCapability`。詳細は運用文書）。縦書きは `--extra vertical-win`（torch 込みで数 GB）。`--title` の明示指定を推奨（詳細は運用文書） |
+| calibrate | 必須（座標を手軽に計測する手段がある: `Cmd+Shift+4` ドラッグ表示） | **不要**（ウィンドウから自動導出、上部メニューバー＋下部ページ番号バーを除外、DPI追従）。カスタム領域で上書きしたい場合は従来どおり `calibrate` も利用可能 |
 
 ## 使い方
 
@@ -92,7 +96,7 @@ uv run kindle2pdf compact output/book.pdf --jpeg-quality 70 --max-width 800
 
 ## 仕組み
 
-キャプチャ（Quartz ネイティブ、～21ms/回）→ 安定待ち → 差分判定（重複破棄/終端検出）→ 
+キャプチャ（macOS: Quartz ネイティブ、～21ms/回 / Windows: mss）→ 安定待ち → 差分判定（重複破棄/終端検出）→ 
 ページ送り（先行発行、以下と並列実行）/ OCR → 画像最適化 → PDF 追記（増分保存）→ 
 チェックポイント記録、を 1 ページずつ回す ストリーミング型パイプライン。
 ページめくりアニメーション中に OCR/encode が並列実行される（先行ページ送り）。
@@ -102,12 +106,13 @@ uv run kindle2pdf compact output/book.pdf --jpeg-quality 70 --max-width 800
 ## 開発
 
 ```bash
-uv run pytest   # テスト（255 件）
+uv run pytest   # テスト（Windows: 378 passed / 2 skipped。skip 2 件は macOS 専用モジュール）
 ```
 
 - ドキュメント索引: [`docs/README.md`](docs/README.md)（PRD / 設計 / ADR / データ契約 / 運用）
-- 実装は `src/kindle2pdf/`。OS 境界（Quartz / osascript / cliclick / ocrmac）を
-  分離し、ロジックは依存注入で単体テスト可能にしている
+- 実装は `src/kindle2pdf/`。OS 境界（macOS: Quartz / osascript / cliclick / ocrmac、
+  Windows: mss / ctypes(user32・dwmapi) / winocr / yomitoku）を分離し、ロジックは
+  依存注入で単体テスト可能にしている
 
 ### エージェント指示書（開発環境メモ）
 

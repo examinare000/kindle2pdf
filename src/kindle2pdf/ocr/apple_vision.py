@@ -5,11 +5,11 @@ from PIL import Image
 from kindle2pdf.models import OcrResult, OcrWord, PageMode, Rect
 from kindle2pdf.ocr.base import OcrEngine
 
-# Words are grouped into the same reading-order column when their bbox x
-# coordinates (in px) differ by no more than this tolerance. Kindle page
-# text rarely aligns to a single pixel column, so a small tolerance absorbs
-# per-character jitter from the recognizer without merging distinct columns.
-_COLUMN_TOLERANCE_PX = 30
+# sort_reading_order (and its tolerance constant) now live in
+# ocr/reading_order.py, shared with other OCR engine backends. Re-exported
+# here so existing `from kindle2pdf.ocr.apple_vision import sort_reading_order`
+# imports keep working, and so this module's own recognize() can call it.
+from kindle2pdf.ocr.reading_order import _COLUMN_TOLERANCE_PX, sort_reading_order  # noqa: F401
 
 _DEFAULT_LANGUAGES = ["ja-JP", "en-US"]
 
@@ -40,51 +40,6 @@ def normalized_to_rect(bbox: tuple[float, float, float, float], img_width: int, 
     height_px = max(1, round(h * img_height))
     y_px = round((1.0 - y - h) * img_height)
     return Rect(x=x_px, y=y_px, width=width_px, height=height_px)
-
-
-def sort_reading_order(words: list[OcrWord], mode: PageMode) -> list[OcrWord]:
-    """Sort OCR words into natural reading order for the given page mode.
-
-    Args:
-        words: OCR words to sort, with px/top-left-origin bboxes.
-        mode: HORIZONTAL (left-to-right, top-to-bottom) or VERTICAL
-            (right-to-left columns, top-to-bottom within a column) reading
-            order, matching Japanese vertical typesetting used by Kindle.
-
-    Returns:
-        A new list of words in reading order. Empty input returns empty output.
-    """
-    if not words:
-        return []
-
-    if mode == PageMode.HORIZONTAL:
-        return sorted(words, key=lambda w: (w.bbox.y, w.bbox.x))
-
-    # VERTICAL: group words into columns by x position (tolerating small
-    # jitter), then order columns right-to-left and words top-to-bottom
-    # within each column.
-    #
-    # Use anchor-based grouping (column's first word's bbox.x) to prevent
-    # chaining: if column anchor is at x=0, tolerance is 30, then x=20
-    # groups with it (diff=20<=30), but x=40 does not (diff=40>30).
-    # Moving-average grouping would chain: avg(0,20)=10, diff(40,10)=30,
-    # so 40 would incorrectly merge.
-    columns: list[list[OcrWord]] = []
-    for word in sorted(words, key=lambda w: w.bbox.x):
-        for column in columns:
-            column_anchor_x = column[0].bbox.x
-            if abs(word.bbox.x - column_anchor_x) <= _COLUMN_TOLERANCE_PX:
-                column.append(word)
-                break
-        else:
-            columns.append([word])
-
-    columns.sort(key=lambda column: column[0].bbox.x, reverse=True)
-
-    result: list[OcrWord] = []
-    for column in columns:
-        result.extend(sorted(column, key=lambda w: w.bbox.y))
-    return result
 
 
 def _recognize_raw(
