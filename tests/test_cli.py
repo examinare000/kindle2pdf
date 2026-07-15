@@ -453,18 +453,6 @@ class TestRunCommandValidation:
 
         assert result.exit_code != 0
 
-    def test_invalid_ocr_choice_rejected(self, tmp_path):
-        """--ocr only accepts "apple"/"ndl"; anything else is a usage error."""
-        config_path = tmp_path / "calibration.json"
-        runner = CliRunner()
-
-        result = runner.invoke(
-            cli,
-            ["run", "--mode", "horizontal", "--ocr", "bogus", "--config", str(config_path)],
-        )
-
-        assert result.exit_code != 0
-
     def test_click_turn_without_click_point_fails(self, tmp_path):
         config_path = tmp_path / "calibration.json"
         _save_calibration(config_path)
@@ -486,7 +474,7 @@ class TestRunCommandValidation:
         assert result.exit_code != 0
 
     def test_ocr_invalid_choice_rejected(self, tmp_path):
-        """--ocr is restricted to the click.Choice(["apple", "windows"]) set."""
+        """--ocr is restricted to the click.Choice(["apple", "windows", "ndl"]) set."""
         config_path = tmp_path / "calibration.json"
         runner = CliRunner()
 
