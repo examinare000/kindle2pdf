@@ -16,6 +16,7 @@ platform of a given branch.
 
 import ctypes
 import importlib.util
+import shutil
 import sys
 
 from kindle2pdf.models import PageMode, ScreenRegion
@@ -94,7 +95,7 @@ def create_ocr_engine(name: str, mode: PageMode, quality: str = "speed") -> OcrE
     """Create the OCR engine implementation for the given name and platform.
 
     Args:
-        name: "apple" or "windows" (the `--ocr` CLI choice).
+        name: "apple", "windows", or "ndl" (the `--ocr` CLI choice).
         mode: Page orientation mode. For "windows" + VERTICAL, this
             preflights yomitoku's availability (see below) before returning,
             since WindowsOcrEngine itself dispatches winocr/yomitoku lazily
@@ -104,7 +105,8 @@ def create_ocr_engine(name: str, mode: PageMode, quality: str = "speed") -> OcrE
             `windows_ocr._VERTICAL_RECOGNIZER_MODELS` (see that mapping's
             comment for the benchmark: "speed" is ~8x faster with comparable
             overall accuracy). Ignored on macOS/"apple" -- Apple Vision/
-            LiveText has no equivalent speed/accuracy knob to switch.
+            LiveText has no equivalent speed/accuracy knob to switch. Also
+            ignored for "ndl" -- NDLOCR-Lite has no such knob either.
 
     Returns:
         An OcrEngine instance matching name.
@@ -113,11 +115,28 @@ def create_ocr_engine(name: str, mode: PageMode, quality: str = "speed") -> OcrE
         ValueError: If name does not match the running platform (e.g. "apple"
             on Windows), name is not a recognized engine name, name is
             "windows" + mode is VERTICAL but yomitoku is not installed (the
-            `vertical-win` extra was not synced), or (name == "windows")
-            quality is not "speed"/"accuracy". Each message names the
+            `vertical-win` extra was not synced), (name == "windows") quality
+            is not "speed"/"accuracy", or name is "ndl" and the `ndlocr-lite`
+            external CLI is not found on PATH. Each message names the
             correct fix (a different `--ocr`/`--ocr-quality` value, or the
-            extra to sync).
+            extra/tool to install).
     """
+    if name == "ndl":
+        # Platform-neutral, unlike "apple"/"windows": NDLOCR-Lite is an
+        # external CLI available on both macOS and Windows, so no
+        # sys.platform branch is needed here. Its availability is checked
+        # eagerly (like "windows" + VERTICAL's yomitoku preflight below)
+        # rather than discovered minutes into a run when the first
+        # recognize() call fails.
+        from kindle2pdf.ocr.ndl import DEFAULT_NDLOCR_COMMAND, NdlOcrEngine
+
+        if shutil.which(DEFAULT_NDLOCR_COMMAND) is None:
+            raise ValueError(
+                "NDLOCR-Lite が見つかりません。"
+                "`uv tool install git+https://github.com/ndl-lab/ndlocr-lite` で導入してください。"
+            )
+        return NdlOcrEngine()
+
     if name == "apple":
         if sys.platform == "darwin":
             from kindle2pdf.ocr.apple_vision import AppleVisionEngine
@@ -156,7 +175,9 @@ def create_ocr_engine(name: str, mode: PageMode, quality: str = "speed") -> OcrE
             "「windows」OCRエンジンはWindows専用です。macOSでは --ocr apple を指定してください。"
         )
 
-    raise ValueError(f"不明なOCRエンジンです: {name!r}（apple / windows のいずれかを指定してください）。")
+    raise ValueError(
+        f"不明なOCRエンジンです: {name!r}（apple / windows / ndl のいずれかを指定してください）。"
+    )
 
 
 def auto_scan_region(window) -> ScreenRegion:

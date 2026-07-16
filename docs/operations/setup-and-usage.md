@@ -15,6 +15,7 @@
 | Python | 3.12 以上 |
 | パッケージ管理 | `uv` |
 | 外部ツール | `cliclick`（クリック送りを使う場合。`brew install cliclick`） |
+| OCR エンジン | Apple Vision（既定・内蔵）。NDLOCR-Lite（オプション、別途導入必須） |
 | 対象アプリ | Kindle for Mac |
 
 ## 2. 権限設定（TCC）
@@ -32,8 +33,9 @@
 | 手順 | 操作 |
 |------|------|
 | 1 | 依存を導入（`uv sync`） |
-| 2 | 必要なら `cliclick` を導入（クリック送り利用時） |
-| 3 | 上記 TCC 権限を付与 |
+| 2 | 必要なら `cliclick` を導入（クリック送り利用時。`brew install cliclick`） |
+| 3 | 必要なら NDLOCR-Lite を導入（高精度 OCR 評価時。`uv tool install git+https://github.com/ndl-lab/ndlocr-lite`） |
+| 4 | 上記 TCC 権限を付与 |
 
 ## 4. 利用手順
 
@@ -48,7 +50,8 @@
 ### 主なオプション（run）
 | オプション | 意味 |
 |-----------|------|
-| `--mode vertical|horizontal` | 書籍の綴じ方向（vertical=右綴じ縦書き、`--turn-direction next` で左矢印を自動選択・macOS Sonoma以降必須 / horizontal=左綴じ横書き、次で右矢印）。OCR エンジンも自動決定（vertical=LiveText / horizontal=Vision） |
+| `--mode vertical|horizontal` | 書籍の綴じ方向（vertical=右綴じ縦書き、`--turn-direction next` で左矢印を自動選択・macOS Sonoma以降必須 / horizontal=左綴じ横書き、次で右矢印） |
+| `--ocr apple\|windows\|ndl` | OCR エンジン選択（既定は OS 自動選択。`apple`=Apple Vision・macOS専用 / `windows`=winocr/yomitoku・Windows専用・§7参照 / `ndl`=NDLOCR-Lite・macOS/Windows両対応・別途導入必須）。NDLOCR-Lite は 1 ページあたり数秒のオーバーヘッド。**resume 時のエンジン混在は非推奨**（1 つの PDF 内で品質不均一） |
 | `--turn key|click` / `--turn-direction next|prev` | ページ送り手段・論理方向（next=読み進める、prev=読み戻す。物理矢印キーは mode が自動決定） |
 | `--click-point x,y` | クリック送りの座標（pt・グローバル）。`--turn click` 時は必須 |
 | `--stop-after` / `--diff-threshold` | 終端の連続一致回数（既定 2）／同一判定の差分しきい値（既定 0.02） |
@@ -88,6 +91,10 @@ uv run kindle2pdf compact output/book.pdf --jpeg-quality 70 --max-width 800
 - 圧縮開始前に元ファイルのバックアップを作成するか、`--output` で新規ファイルを指定することを推奨する。
 
 ## 5. 運用上の注意
+
+- **OCR エンジンの一貫性** — resume で追記再開する場合、**同じエンジン（`--ocr` 値）を指定**してください。
+  別のエンジンに切り替えると、1 つの PDF 内で複数エンジンの認識結果が混在し、品質が不均一になります。
+  異なるエンジンで比較したい場合は、新規に別の出力先で実行してください（`scripts/compare_ocr.py` も参照）。
 
 - 実行中は Kindle を**前面のまま放置**するのが望ましい。前面喪失は自動検知・一時停止・自動復帰する
   ようになった（`../design/pipeline-and-states.md` §6、ADR-008）。ユーザーが意図的に他アプリを
@@ -138,6 +145,7 @@ OS 間で使い回せない）。以下は Windows 固有の前提・セット�
 | OS | Windows 11 |
 | Python | 3.12 以上 |
 | パッケージ管理 | `uv` |
+| OCR エンジン | winocr（横書き・既定）/ yomitoku（縦書き・既定）。オプション: NDLOCR-Lite（`--ocr ndl`。macOS/Windows両対応の外部CLI、別途導入必須。`uv tool install git+https://github.com/ndl-lab/ndlocr-lite`） |
 | 対象アプリ | Kindle for PC（レガシー版 2.x）、または Microsoft Store 版 "Amazon Kindle: Reading App"。**両方とも `Kindle.exe` という名前の通常の Win32 トップレベルウィンドウ**であり、同一ロジックで検出できることを実機検証済み（ADR-010「実機検証結果」節。Store 版のインストール先は `C:\Program Files\WindowsApps\AMZNKindle.AmazonKindleReadingApp_...\KatxopoApp\Kindle.exe`） |
 
 ### 7.2 セットアップ

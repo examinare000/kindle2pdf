@@ -188,11 +188,16 @@ def _make_controller(
     image_paths = image_paths or {}
     is_valid_fn = is_valid if callable(is_valid) else (lambda hwnd: is_valid)
     if frames is None:
-        frames_fn = lambda hwnd: (0, 0, 800, 600)
+
+        def frames_fn(hwnd):
+            return (0, 0, 800, 600)
+
     elif callable(frames):
         frames_fn = frames
     else:
-        frames_fn = lambda hwnd: frames.get(hwnd)
+
+        def frames_fn(hwnd):
+            return frames.get(hwnd)
     monkeypatch.setattr(wcw, "enumerate_top_level_windows", lambda: windows)
     monkeypatch.setattr(
         wcw, "get_process_image_path", lambda pid: image_paths.get(pid)

@@ -248,10 +248,11 @@ def calibrate(rect: ScreenRegion, display: int, config: Path) -> None:
 )
 @click.option(
     "--ocr",
-    type=click.Choice(["apple", "windows"]),
+    type=click.Choice(["apple", "windows", "ndl"]),
     default=_default_ocr_choice,
     help=(
-        "使用するOCRエンジン（apple=macOS Vision/LiveText、windows=winocr/yomitoku）。"
+        "使用するOCRエンジン（apple=macOS Vision/LiveText、windows=winocr/yomitoku、"
+        "ndl=NDLOCR-Lite外部CLI・macOS/Windows両対応）。"
         "既定値はOSにより自動選択（macOS→apple / Windows→windows）。"
     ),
 )

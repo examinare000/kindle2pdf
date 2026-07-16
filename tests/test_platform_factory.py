@@ -190,6 +190,57 @@ class TestCreateOcrEngine:
             platform_factory.create_ocr_engine("bogus", PageMode.HORIZONTAL)
 
 
+class TestCreateOcrEngineNdl:
+    """"ndl" (NDLOCR-Lite) is platform-neutral -- unlike "apple"/"windows", it
+    dispatches to the same NdlOcrEngine regardless of sys.platform, since it
+    is an external CLI available on both macOS and Windows. Availability is
+    preflighted here the same way "windows"+VERTICAL preflights yomitoku, so
+    a missing `ndlocr-lite` executable fails fast before Kindle's window is
+    ever touched, rather than surfacing mid-run from NdlOcrEngine.recognize()."""
+
+    @pytest.mark.parametrize("platform_name", ["darwin", "win32"])
+    def test_missing_executable_raises_value_error_with_install_instructions(
+        self, monkeypatch, platform_name
+    ):
+        monkeypatch.setattr(platform_factory.sys, "platform", platform_name)
+        monkeypatch.setattr(platform_factory.shutil, "which", lambda name: None)
+
+        with pytest.raises(ValueError, match="NDLOCR-Lite"):
+            platform_factory.create_ocr_engine("ndl", PageMode.HORIZONTAL)
+
+    @pytest.mark.parametrize("platform_name", ["darwin", "win32"])
+    def test_available_executable_returns_ndl_ocr_engine(self, monkeypatch, platform_name):
+        """NdlOcrEngine's constructor touches no platform-only API, so this
+        exercises the real import/instantiation, not a fake."""
+        monkeypatch.setattr(platform_factory.sys, "platform", platform_name)
+        monkeypatch.setattr(
+            platform_factory.shutil, "which", lambda name: "/usr/local/bin/ndlocr-lite"
+        )
+
+        from kindle2pdf.ocr.ndl import NdlOcrEngine
+
+        engine = platform_factory.create_ocr_engine("ndl", PageMode.HORIZONTAL)
+
+        assert isinstance(engine, NdlOcrEngine)
+
+    def test_quality_is_ignored_without_error(self, monkeypatch):
+        """NDLOCR-Lite has no speed/accuracy knob (unlike yomitoku on
+        Windows), so quality must never gate the ndl branch, even when the
+        value is not a recognized "speed"/"accuracy" choice."""
+        monkeypatch.setattr(platform_factory.sys, "platform", "darwin")
+        monkeypatch.setattr(
+            platform_factory.shutil, "which", lambda name: "/usr/local/bin/ndlocr-lite"
+        )
+
+        from kindle2pdf.ocr.ndl import NdlOcrEngine
+
+        engine = platform_factory.create_ocr_engine(
+            "ndl", PageMode.HORIZONTAL, quality="bogus"
+        )
+
+        assert isinstance(engine, NdlOcrEngine)
+
+
 class TestCreateOcrEngineQuality:
     """create_ocr_engine's `quality` kwarg controls yomitoku's vertical
     text_recognizer model on Windows (see windows_ocr._VERTICAL_RECOGNIZER_MODELS

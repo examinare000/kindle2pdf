@@ -474,7 +474,7 @@ class TestRunCommandValidation:
         assert result.exit_code != 0
 
     def test_ocr_invalid_choice_rejected(self, tmp_path):
-        """--ocr is restricted to the click.Choice(["apple", "windows"]) set."""
+        """--ocr is restricted to the click.Choice(["apple", "windows", "ndl"]) set."""
         config_path = tmp_path / "calibration.json"
         runner = CliRunner()
 
@@ -981,6 +981,13 @@ class TestRunCommandWiring:
         """Non-default max_pages/stop_after/diff_threshold/ocr must be wired to RunConfig.
 
         Also verifies that PageDetector is initialized with the custom threshold.
+
+        --ocr uses "ndl" (rather than an arbitrary placeholder string) because
+        --ocr is a click.Choice restricted to "apple"/"windows"/"ndl". Actual
+        engine construction (including ndl's `ndlocr-lite` presence check) is
+        handled by create_ocr_engine(), which _patch_run_collaborators() mocks
+        out entirely -- cli.py itself no longer knows which --ocr values need
+        preflighting, so no extra ndl-specific patching is needed here.
         """
         config_path = tmp_path / "calibration.json"
         _save_calibration(config_path)
@@ -1005,7 +1012,7 @@ class TestRunCommandWiring:
                     "--diff-threshold",
                     "0.1",
                     "--ocr",
-                    "windows",
+                    "ndl",
                     "--output-dir",
                     str(output_dir),
                     "--config",
@@ -1023,7 +1030,7 @@ class TestRunCommandWiring:
         assert run_config.max_pages == 50
         assert run_config.stop_after == 3
         assert run_config.diff_threshold == 0.1
-        assert run_config.ocr == "windows"
+        assert run_config.ocr == "ndl"
 
         # Verify PageDetector was initialized with the custom threshold
         mocks["detector"].assert_called_once_with(threshold=0.1)
@@ -1096,6 +1103,103 @@ class TestRunCommandWiring:
         assert result.exit_code == 0, result.output
         run_config = mocks["orchestrator"].return_value.run.call_args[0][0]
         assert run_config.optimize.enabled is False
+
+
+class TestRunCommandOcrSelection:
+    """--ocr ndl's eager gating on ndlocr-lite's presence now lives in
+    create_ocr_engine() (platform_factory.py), not cli.py -- ndl is
+    platform-neutral (unlike apple/windows) so it needs no sys.platform
+    branch, but still preflights the external CLI's availability before
+    capture starts. cli.py's only remaining job for --ocr is calling
+    create_ocr_engine() and turning its ValueError into a clean
+    click.ClickException (already covered generically by
+    TestRunCommandOcrPlatformDispatch.test_apple_ocr_on_win32_raises_clean_error);
+    these tests confirm that same wrapping also applies to the ndl path, and
+    that a real NdlOcrEngine (not AppleVisionEngine) reaches Orchestrator."""
+
+    def test_ndl_missing_executable_fails_before_capture(self, tmp_path, monkeypatch):
+        """Missing ndlocr-lite must raise a clean CLI error (ValueError from
+        create_ocr_engine wrapped as click.ClickException by cli.py), raised
+        before window.activate() -- capture must never be attempted."""
+        from kindle2pdf import platform_factory
+
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        monkeypatch.setattr(platform_factory.shutil, "which", lambda name: None)
+        fake_window = type(
+            "FakeWindow", (), {"get_window_title": lambda self: "本", "activate": lambda self: None}
+        )()
+        monkeypatch.setattr("kindle2pdf.cli.create_window_controller", lambda: fake_window)
+
+        runner = CliRunner()
+        result = runner.invoke(
+            cli,
+            [
+                "run",
+                "--mode",
+                "horizontal",
+                "--title",
+                "本",
+                "--ocr",
+                "ndl",
+                "--output-dir",
+                str(output_dir),
+                "--config",
+                str(config_path),
+            ],
+        )
+
+        assert result.exit_code != 0
+        assert "Traceback" not in result.output
+        assert "NDLOCR-Lite" in result.output
+
+    def test_ndl_available_wires_ndl_engine_into_orchestrator(self, tmp_path, monkeypatch):
+        """--ocr ndl with ndlocr-lite available constructs a real NdlOcrEngine
+        (not AppleVisionEngine) and passes it to Orchestrator."""
+        from kindle2pdf.ocr.ndl import NdlOcrEngine
+
+        config_path = tmp_path / "calibration.json"
+        _save_calibration(config_path)
+        output_dir = tmp_path / "output"
+
+        # Let the real create_ocr_engine()/NdlOcrEngine run (unlike other
+        # --ocr tests, which mock create_ocr_engine wholesale via
+        # _patch_run_collaborators) so this test exercises the actual ndl
+        # wiring end to end; only the external CLI presence check is faked.
+        patches = _patch_run_collaborators()
+        del patches["ocr"]
+        mocks = {name: p.start() for name, p in patches.items()}
+        monkeypatch.setattr(
+            "kindle2pdf.platform_factory.shutil.which",
+            lambda name: "/usr/local/bin/ndlocr-lite",
+        )
+        try:
+            runner = CliRunner()
+            result = runner.invoke(
+                cli,
+                [
+                    "run",
+                    "--mode",
+                    "horizontal",
+                    "--title",
+                    "本",
+                    "--ocr",
+                    "ndl",
+                    "--output-dir",
+                    str(output_dir),
+                    "--config",
+                    str(config_path),
+                ],
+            )
+        finally:
+            for p in patches.values():
+                p.stop()
+
+        assert result.exit_code == 0, result.output
+        orchestrator_kwargs = mocks["orchestrator"].call_args.kwargs
+        assert isinstance(orchestrator_kwargs["ocr"], NdlOcrEngine)
 
 
 class TestRunCommandFocusTimeoutWiring:
