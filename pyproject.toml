@@ -1,6 +1,6 @@
 [project]
 name = "kindle2pdf"
-version = "0.6.0"
+version = "0.7.0"
 description = "Kindle for Mac / Kindle for PC の書籍を自動キャプチャ・OCR し、検索可能 PDF として私的アーカイブする CLI"
 readme = "README.md"
 authors = [
